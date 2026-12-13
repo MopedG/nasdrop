@@ -1,0 +1,171 @@
+package io.github.mopedg.nasdrop.core
+
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import kotlin.random.Random
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
+
+/**
+ * Runs against a local FTPS server (testserver/ftps_server.py) when NASDROP_TEST_PORT and
+ * NASDROP_TEST_ROOT are set; otherwise the tests are skipped.
+ */
+class FtpsIntegrationTest {
+    private val port = System.getenv("NASDROP_TEST_PORT")?.toIntOrNull()
+    private val root = System.getenv("NASDROP_TEST_ROOT")?.let(::File)
+    private lateinit var scope: CoroutineScope
+
+    private fun base(pin: String? = null) = NasConnection(
+        id = "test", name = "Test", host = "localhost", port = port ?: 0,
+        username = "nasdrop", password = "geheim", pinnedCertSha256 = pin,
+    )
+
+    private fun pinned(): NasConnection {
+        val e = assertFailsWith<UntrustedCertificateException> { FtpsSession.open(base()) }
+        return base(e.info.sha256)
+    }
+
+    @BeforeTest
+    fun setUp() {
+        scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    }
+
+    @AfterTest
+    fun tearDown() = scope.cancel()
+
+    @Test
+    fun unknownCertificateIsRejectedAndPinningWorks() {
+        if (port == null) return
+        val e = assertFailsWith<UntrustedCertificateException> { FtpsSession.open(base()) }
+        assertEquals(64, e.info.sha256.length)
+        FtpsSession.open(base(e.info.sha256)).use { it.list("/") }
+        assertFailsWith<UntrustedCertificateException> { FtpsSession.open(base("00".repeat(32))) }
+    }
+
+    @Test
+    fun wrongPasswordIsReported() {
+        if (port == null) return
+        assertFailsWith<LoginFailedException> { FtpsSession.open(pinned().copy(password = "falsch")) }
+    }
+
+    @Test
+    fun browseCreateRenameDelete() {
+        if (port == null) return
+        FtpsSession.open(pinned()).use { s ->
+            s.makeDirectory("/Ordner mit Ümläuten")
+            s.upload(ByteArrayInputStream("hallo".toByteArray()), "/Ordner mit Ümläuten/a.txt", append = false) {}
+            s.rename("/Ordner mit Ümläuten/a.txt", "/Ordner mit Ümläuten/b.txt")
+            val list = s.list("/Ordner mit Ümläuten")
+            assertEquals(listOf("b.txt"), list.map { it.name })
+            assertEquals(5L, list.single().size)
+            assertEquals(5L, s.sizeOrNull("/Ordner mit Ümläuten/b.txt"))
+            s.delete("/Ordner mit Ümläuten/b.txt", false)
+            s.delete("/Ordner mit Ümläuten", true)
+            assertTrue(s.list("/").none { it.name == "Ordner mit Ümläuten" })
+        }
+    }
+
+    @Test
+    fun uploadResumesAfterConnectionLossAndAvoidsNameClash() = runBlocking {
+        if (port == null) return@runBlocking
+        val connection = pinned()
+        val data = Random(1).nextBytes(3 * 1024 * 1024 + 17)
+        File(root, "Upload").mkdirs()
+        File(root, "Upload/video.mp4").writeText("schon da")
+
+        var opens = 0
+        val flaky = object : LocalSource {
+            override val name = "video.mp4"
+            override val size = data.size.toLong()
+            override fun open(): InputStream {
+                opens++
+                // First attempt dies after 1 MB, like a dropped mobile connection.
+                return if (opens == 1) FailingStream(data, failAfter = 1024 * 1024) else ByteArrayInputStream(data)
+            }
+        }
+        val manager = TransferManager(scope, FakeServices(), { connection }) {}
+        manager.enqueueUploads(connection.id, "/Upload", listOf(flaky))
+        val done = withTimeout(60_000) { manager.items.first { l -> l.isNotEmpty() && l.none { it.status.isActive } } }
+
+        assertEquals(TransferStatus.DONE, done.single().status, done.single().message)
+        assertEquals("video (1).mp4", done.single().name)
+        assertContentEquals(data, File(root, "Upload/video (1).mp4").readBytes())
+        assertEquals("schon da", File(root, "Upload/video.mp4").readText())
+        assertTrue(File(root, "Upload").list()!!.none { it.endsWith(FtpsSession.PART_SUFFIX) })
+        assertEquals(2, opens)
+    }
+
+    @Test
+    fun downloadWritesTarget() = runBlocking {
+        if (port == null) return@runBlocking
+        val connection = pinned()
+        val data = Random(2).nextBytes(2 * 1024 * 1024)
+        File(root, "Dokumente").mkdirs()
+        File(root, "Dokumente/rechnung.pdf").writeBytes(data)
+
+        val target = MemoryTarget()
+        val services = FakeServices(target)
+        val manager = TransferManager(scope, services, { connection }) {}
+        val entry = FtpsSession.open(connection).use { s -> s.list("/Dokumente").single() }
+        manager.enqueueDownload(connection.id, entry)
+        val done = withTimeout(60_000) { manager.items.first { l -> l.isNotEmpty() && l.none { it.status.isActive } } }
+
+        assertEquals(TransferStatus.DONE, done.single().status, done.single().message)
+        assertTrue(target.completed)
+        assertContentEquals(data, target.bytes.toByteArray())
+    }
+
+    private class FailingStream(data: ByteArray, private val failAfter: Int) : InputStream() {
+        private val inner = ByteArrayInputStream(data)
+        private var read = 0
+        override fun read(): Int = check(1).let { inner.read().also { if (it >= 0) read++ } }
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            check(len)
+            val n = inner.read(b, off, minOf(len, failAfter - read))
+            if (n > 0) read += n
+            return n
+        }
+
+        private fun check(len: Int) {
+            if (read >= failAfter && len > 0) throw IOException("Verbindung verloren (simuliert)")
+        }
+    }
+
+    private class MemoryTarget : DownloadTarget {
+        var bytes = ByteArrayOutputStream()
+        var completed = false
+        override val description = "Speicher"
+        override fun openOutput(): OutputStream = ByteArrayOutputStream().also { bytes = it }
+        override fun complete() {
+            completed = true
+        }
+
+        override fun abort() = Unit
+    }
+
+    private class FakeServices(private val target: DownloadTarget = MemoryTarget()) : PlatformServices {
+        override val secureStorage = object : SecureStorage {
+            override fun load(): String? = null
+            override fun save(data: String) = Unit
+        }
+        override val cacheDir: File = File(System.getProperty("java.io.tmpdir"), "nasdrop-test-cache")
+        override fun createDownloadTarget(fileName: String) = target
+        override fun openLocalFile(file: File, displayName: String) = Unit
+    }
+}

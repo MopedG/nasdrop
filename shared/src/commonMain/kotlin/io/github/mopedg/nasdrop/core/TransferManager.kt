@@ -1,0 +1,314 @@
+package io.github.mopedg.nasdrop.core
+
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+
+enum class TransferKind { UPLOAD, DOWNLOAD, OPEN }
+
+enum class TransferStatus {
+    QUEUED, RUNNING, WAITING_RETRY, DONE, FAILED, CANCELLED;
+
+    val isActive get() = this == QUEUED || this == RUNNING || this == WAITING_RETRY
+}
+
+data class Transfer(
+    val id: Long,
+    val kind: TransferKind,
+    val connectionId: String,
+    val name: String,
+    /** Upload: target folder. Download/Open: remote file path. */
+    val remotePath: String,
+    val totalBytes: Long,
+    val doneBytes: Long = 0,
+    val status: TransferStatus = TransferStatus.QUEUED,
+    val message: String? = null,
+) {
+    val progress: Float? get() = if (totalBytes > 0) (doneBytes.toFloat() / totalBytes).coerceIn(0f, 1f) else null
+}
+
+private class TransferCancelled : RuntimeException()
+
+/**
+ * Runs uploads and downloads one after another (one queue each), each on its own connection.
+ * Failed transfers are retried with backoff; uploads continue where they stopped.
+ *
+ * Uploads are written to a hidden ".name.nasdrop-part" file first and renamed at the end,
+ * so a half-finished upload never looks like a complete file on the NAS.
+ */
+class TransferManager(
+    private val scope: CoroutineScope,
+    private val services: PlatformServices,
+    private val connectionFor: (String) -> NasConnection?,
+    private val notify: (String) -> Unit,
+) {
+    private val _items = MutableStateFlow<List<Transfer>>(emptyList())
+    val items: StateFlow<List<Transfer>> = _items.asStateFlow()
+    val hasActive = items.map { list -> list.any { it.status.isActive } }.distinctUntilChanged()
+
+    /** Called (on a background thread) after an upload into [dir] finished. */
+    var onUploadFinished: ((connectionId: String, dir: String) -> Unit)? = null
+
+    private sealed interface Spec {
+        class Upload(val source: LocalSource, val dir: String) : Spec {
+            @Volatile
+            var finalName: String? = null
+        }
+
+        class Download(val remotePath: String, val target: DownloadTarget) : Spec
+        class Open(val remotePath: String, val file: File, val modifiedMillis: Long?) : Spec
+    }
+
+    private val specs = ConcurrentHashMap<Long, Spec>()
+    private val cancelled: MutableSet<Long> = ConcurrentHashMap.newKeySet()
+    private val ids = AtomicLong(1)
+    private val uploadQueue = Channel<Long>(Channel.UNLIMITED)
+    private val downloadQueue = Channel<Long>(Channel.UNLIMITED)
+
+    init {
+        scope.launch(Dispatchers.IO) { worker(uploadQueue) }
+        scope.launch(Dispatchers.IO) { worker(downloadQueue) }
+        scope.launch { hasActive.collect { services.onTransfersActiveChanged(it) } }
+    }
+
+    fun enqueueUploads(connectionId: String, dir: String, sources: List<LocalSource>) {
+        for (source in sources) {
+            add(
+                Transfer(ids.getAndIncrement(), TransferKind.UPLOAD, connectionId, source.name, dir, source.size),
+                Spec.Upload(source, dir),
+                uploadQueue,
+            )
+        }
+    }
+
+    fun enqueueDownload(connectionId: String, entry: RemoteEntry) {
+        add(
+            Transfer(ids.getAndIncrement(), TransferKind.DOWNLOAD, connectionId, entry.name, entry.path, entry.size),
+            Spec.Download(entry.path, services.createDownloadTarget(entry.name)),
+            downloadQueue,
+        )
+    }
+
+    /** Downloads into the cache (if not cached yet) and opens the file with the system viewer. */
+    fun enqueueOpen(connectionId: String, entry: RemoteEntry) {
+        val folder = File(services.cacheDir, "%08x".format((connectionId + entry.path).hashCode()))
+        val file = File(folder, entry.name)
+        val cached = file.exists() && file.length() == entry.size &&
+            (entry.modifiedMillis == null || file.lastModified() == entry.modifiedMillis)
+        if (cached) {
+            services.openLocalFile(file, entry.name)
+            return
+        }
+        add(
+            Transfer(ids.getAndIncrement(), TransferKind.OPEN, connectionId, entry.name, entry.path, entry.size),
+            Spec.Open(entry.path, file, entry.modifiedMillis),
+            downloadQueue,
+        )
+    }
+
+    fun cancel(id: Long) {
+        cancelled += id
+        _items.update { list ->
+            list.map {
+                if (it.id == id && (it.status == TransferStatus.QUEUED || it.status == TransferStatus.WAITING_RETRY)) {
+                    it.copy(status = TransferStatus.CANCELLED, message = null)
+                } else {
+                    it
+                }
+            }
+        }
+    }
+
+    fun retry(id: Long) {
+        val t = _items.value.firstOrNull { it.id == id } ?: return
+        if (t.status != TransferStatus.FAILED) return
+        cancelled -= id
+        update(id) { it.copy(status = TransferStatus.QUEUED, message = null) }
+        (if (t.kind == TransferKind.UPLOAD) uploadQueue else downloadQueue).trySend(id)
+    }
+
+    fun clearFinished() {
+        val finished = _items.value.filterNot { it.status.isActive }.map { it.id }.toSet()
+        finished.forEach { specs.remove(it); cancelled.remove(it) }
+        _items.update { list -> list.filter { it.id !in finished } }
+    }
+
+    private fun add(transfer: Transfer, spec: Spec, queue: Channel<Long>) {
+        specs[transfer.id] = spec
+        _items.update { it + transfer }
+        queue.trySend(transfer.id)
+    }
+
+    private fun update(id: Long, transform: (Transfer) -> Transfer) {
+        _items.update { list -> list.map { if (it.id == id) transform(it) else it } }
+    }
+
+    private fun current(id: Long) = _items.value.firstOrNull { it.id == id }
+
+    private suspend fun worker(queue: Channel<Long>) {
+        var session: FtpsSession? = null
+        var sessionConnection: NasConnection? = null
+
+        for (id in queue) {
+            val transfer = current(id) ?: continue
+            if (transfer.status == TransferStatus.CANCELLED || id in cancelled) continue
+            val spec = specs[id] ?: continue
+            val connection = connectionFor(transfer.connectionId)
+            if (connection == null) {
+                update(id) { it.copy(status = TransferStatus.FAILED, message = "Verbindung wurde entfernt.") }
+                continue
+            }
+
+            var attempt = 0
+            while (true) {
+                update(id) { it.copy(status = TransferStatus.RUNNING, message = null) }
+                try {
+                    if (session == null || sessionConnection != connection) {
+                        session?.close()
+                        session = FtpsSession.open(connection)
+                        sessionConnection = connection
+                    }
+                    execute(session, current(id) ?: break, spec, progressReporter(id))
+                    update(id) { it.copy(status = TransferStatus.DONE, doneBytes = maxOf(it.doneBytes, it.totalBytes)) }
+                    break
+                } catch (e: TransferCancelled) {
+                    session?.close()
+                    session = null
+                    cleanupAfterGiveUp(spec)
+                    update(id) { it.copy(status = TransferStatus.CANCELLED, message = null) }
+                    break
+                } catch (e: Exception) {
+                    session?.close()
+                    session = null
+                    if (!e.isTransient() || attempt >= RETRY_DELAYS_SECONDS.size) {
+                        cleanupAfterGiveUp(spec)
+                        update(id) { it.copy(status = TransferStatus.FAILED, message = e.toUserMessage()) }
+                        break
+                    }
+                    val wait = RETRY_DELAYS_SECONDS[attempt++]
+                    update(id) {
+                        it.copy(
+                            status = TransferStatus.WAITING_RETRY,
+                            message = "${e.toUserMessage()} Neuer Versuch in $wait s …",
+                        )
+                    }
+                    delay(wait * 1000L)
+                    if (id in cancelled) {
+                        cleanupAfterGiveUp(spec)
+                        update(id) { it.copy(status = TransferStatus.CANCELLED, message = null) }
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    private fun progressReporter(id: Long): (Long) -> Unit {
+        var lastUpdate = 0L
+        return { bytes ->
+            if (id in cancelled) throw TransferCancelled()
+            val now = System.currentTimeMillis()
+            if (now - lastUpdate > 250) {
+                lastUpdate = now
+                update(id) { it.copy(doneBytes = bytes) }
+            }
+        }
+    }
+
+    private fun execute(session: FtpsSession, t: Transfer, spec: Spec, progress: (Long) -> Unit) {
+        when (spec) {
+            is Spec.Upload -> upload(session, t, spec, progress)
+            is Spec.Download -> {
+                spec.target.openOutput().use { out -> session.download(spec.remotePath, out, progress) }
+                spec.target.complete()
+                notify("„${t.name}“ gespeichert in ${spec.target.description}")
+            }
+            is Spec.Open -> {
+                spec.file.parentFile?.mkdirs()
+                val tmp = File(spec.file.path + ".part")
+                FileOutputStream(tmp).use { out -> session.download(spec.remotePath, out, progress) }
+                spec.file.delete()
+                if (!tmp.renameTo(spec.file)) throw IOException("Datei konnte nicht gespeichert werden")
+                spec.modifiedMillis?.let { spec.file.setLastModified(it) }
+                services.openLocalFile(spec.file, t.name)
+            }
+        }
+    }
+
+    private fun upload(session: FtpsSession, t: Transfer, spec: Spec.Upload, progress: (Long) -> Unit) {
+        val fresh = spec.finalName == null
+        val finalName = spec.finalName ?: run {
+            val taken = session.list(spec.dir).map { it.name }.toHashSet()
+            RemotePath.uniqueName(spec.source.name, taken).also { name ->
+                spec.finalName = name
+                update(t.id) { it.copy(name = name) }
+            }
+        }
+        val partPath = RemotePath.join(spec.dir, ".$finalName${FtpsSession.PART_SUFFIX}")
+
+        var offset = if (fresh) {
+            session.deleteQuietly(partPath)
+            0L
+        } else {
+            session.sizeOrNull(partPath) ?: 0L
+        }
+        if (t.totalBytes in 0 until offset) {
+            session.deleteQuietly(partPath)
+            offset = 0L
+        }
+
+        spec.source.open().use { input ->
+            input.skipFully(offset)
+            progress(offset)
+            session.upload(input, partPath, append = offset > 0) { n -> progress(offset + n) }
+        }
+        if (t.totalBytes >= 0) {
+            val uploaded = session.sizeOrNull(partPath)
+            if (uploaded != null && uploaded != t.totalBytes) {
+                throw IOException("Hochgeladene Größe passt nicht ($uploaded von ${t.totalBytes} Bytes)")
+            }
+        }
+        session.rename(partPath, RemotePath.join(spec.dir, finalName))
+        onUploadFinished?.invoke(t.connectionId, spec.dir)
+    }
+
+    private fun cleanupAfterGiveUp(spec: Spec) {
+        when (spec) {
+            is Spec.Download -> runCatching { spec.target.abort() }
+            is Spec.Open -> runCatching { File(spec.file.path + ".part").delete() }
+            is Spec.Upload -> Unit // the hidden part file stays; a retry can continue from it
+        }
+    }
+
+    private fun InputStream.skipFully(bytes: Long) {
+        var remaining = bytes
+        while (remaining > 0) {
+            val skipped = skip(remaining)
+            if (skipped > 0) {
+                remaining -= skipped
+            } else if (read() >= 0) {
+                remaining--
+            } else {
+                throw IOException("Lokale Datei ist kürzer als erwartet")
+            }
+        }
+    }
+
+    private companion object {
+        val RETRY_DELAYS_SECONDS = listOf(2, 5, 10, 20, 30, 30, 60, 60, 120, 120)
+    }
+}
