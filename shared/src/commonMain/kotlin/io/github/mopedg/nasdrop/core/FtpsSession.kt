@@ -123,6 +123,11 @@ class FtpsSession private constructor(private val ftp: FTPSClient) : Closeable {
             val trust = PinningTrustManager(connection.host, connection.pinnedCertSha256)
             val ftp = FTPSClient("TLS", false).apply {
                 setTrustManager(trust)
+                // TLS 1.3 servers send session tickets after the handshake. We never read from an upload
+                // data connection, so on close() the unread ticket makes the OS reset the connection and
+                // the server drops the last few hundred KB (seen with Android's Conscrypt). TLS 1.2 has no
+                // post-handshake messages.
+                enabledProtocols = arrayOf("TLSv1.2")
                 controlEncoding = "UTF-8"
                 connectTimeout = 20_000
                 defaultTimeout = 30_000

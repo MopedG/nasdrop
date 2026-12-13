@@ -1,6 +1,8 @@
 """Local FTPS server (explicit TLS, like the FRITZ!Box) for the integration tests.
 
-usage: python ftps_server.py <root-dir> <cert.pem> <port>
+usage: python ftps_server.py <root-dir> <cert.pem> <port> [masquerade-address]
+
+masquerade-address: address announced for passive data connections, e.g. 10.0.2.2 for the Android emulator.
 """
 import sys
 from pyftpdlib.authorizers import DummyAuthorizer
@@ -16,4 +18,6 @@ handler.authorizer = auth
 handler.tls_control_required = True
 handler.tls_data_required = True
 handler.passive_ports = range(60000, 60100)
+if len(sys.argv) > 4:
+    handler.masquerade_address = sys.argv[4]
 FTPServer(("127.0.0.1", port), handler).serve_forever()

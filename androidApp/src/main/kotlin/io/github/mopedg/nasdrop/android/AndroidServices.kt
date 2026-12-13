@@ -89,8 +89,15 @@ class UriSource(
                         }
                     }
             }
-            val fallback = uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "datei"
-            return UriSource(context, uri, (name ?: fallback).replace('/', '_'), size)
+            return UriSource(context, uri, (name ?: fallbackName(context, uri)).replace('/', '_'), size)
+        }
+
+        /** Used when the sharing app does not tell us the file name, e.g. "NasDrop_20261213_144210_123.jpg". */
+        private fun fallbackName(context: Context, uri: Uri): String {
+            val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+            val ext = mime?.let { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }
+            val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss_SSS", java.util.Locale.ROOT).format(java.util.Date())
+            return "NasDrop_$stamp" + (ext?.let { ".$it" } ?: "")
         }
     }
 }

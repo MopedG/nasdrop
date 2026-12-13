@@ -23,6 +23,8 @@ fun Throwable.toUserMessage(): String = when (this) {
         552 -> "Auf der Festplatte ist nicht genug Platz."
         else -> "Die FritzBox meldet: $message"
     }
+    is SecurityException -> "Kein Zugriff mehr auf die Datei. Bitte wähle oder teile sie noch einmal."
+    is java.io.FileNotFoundException -> "Die Datei wurde nicht gefunden – wurde sie gelöscht oder verschoben?"
     else -> message ?: this::class.simpleName ?: "Unbekannter Fehler"
 }
 
@@ -31,6 +33,7 @@ fun Throwable.isTransient(): Boolean = when (this) {
     is UntrustedCertificateException, is LoginFailedException -> false
     is RemoteException -> !permanent
     is UnknownHostException -> true // mobile network may come back
+    is java.io.FileNotFoundException -> false
     is IOException -> true
     else -> false
 }
