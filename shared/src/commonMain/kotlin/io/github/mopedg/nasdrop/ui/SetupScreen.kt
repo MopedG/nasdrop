@@ -94,6 +94,7 @@ fun SetupScreen(state: AppState, editing: NasConnection?, snackbar: SnackbarHost
             username = user.trim(),
             password = password,
             pinnedCertSha256 = pinned,
+            visibleFolders = editing?.visibleFolders.orEmpty(),
         )
     }
 

@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.MoreVert
@@ -100,8 +101,10 @@ fun BrowserScreen(
                     )
                 },
                 actions = {
-                    IconButton(onClick = { showNewFolder = true }) {
-                        Icon(Icons.Filled.CreateNewFolder, contentDescription = "Neuer Ordner")
+                    if (state.canWriteHere) {
+                        IconButton(onClick = { showNewFolder = true }) {
+                            Icon(Icons.Filled.CreateNewFolder, contentDescription = "Neuer Ordner")
+                        }
                     }
                     IconButton(onClick = state::refresh) {
                         Icon(Icons.Filled.Refresh, contentDescription = "Aktualisieren")
@@ -112,6 +115,11 @@ fun BrowserScreen(
                             Icon(Icons.Filled.MoreVert, contentDescription = "Mehr")
                         }
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("Sichtbare Ordner auswählen") },
+                                leadingIcon = { Icon(Icons.Filled.FolderOpen, null) },
+                                onClick = { menu = false; state.openFolderSettings() },
+                            )
                             DropdownMenuItem(
                                 text = { Text("Verbindung bearbeiten") },
                                 leadingIcon = { Icon(Icons.Filled.Edit, null) },
@@ -135,7 +143,11 @@ fun BrowserScreen(
         snackbarHost = { SnackbarHost(snackbar) },
     ) { padding ->
         Column(Modifier.padding(padding).fillMaxSize()) {
-            Breadcrumbs(state.currentPath, onNavigate = { state.openDir(it) })
+            Breadcrumbs(
+                crumbs = state.folderScope.crumbs(state.currentPath),
+                onNavigate = { state.openDir(it) },
+                onHome = { state.openDir(state.folderScope.home) },
+            )
 
             if (state.pendingShare.isNotEmpty()) {
                 ShareBanner(
@@ -143,6 +155,14 @@ fun BrowserScreen(
                     target = state.currentPath,
                     onUpload = state::uploadShareHere,
                     onCancel = state::cancelShare,
+                    canUploadHere = state.canWriteHere,
+                )
+            } else if (!state.canWriteHere) {
+                Text(
+                    "Öffne einen Ordner, um Dateien hochzuladen.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                 )
             } else {
                 DropZone(
@@ -170,8 +190,8 @@ fun BrowserScreen(
                             Spacer(Modifier.height(12.dp))
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(onClick = state::refresh) { Text("Nochmal versuchen") }
-                                if (state.currentPath != "/") {
-                                    OutlinedButton(onClick = { state.openDir("/") }) { Text("Zum Anfang") }
+                                if (state.currentPath != state.folderScope.home) {
+                                    OutlinedButton(onClick = { state.openDir(state.folderScope.home) }) { Text("Zum Anfang") }
                                 }
                             }
                         }
@@ -189,6 +209,7 @@ fun BrowserScreen(
                         onDownload = state::download,
                         onRename = { toRename = it },
                         onDelete = { toDelete = it },
+                        canEdit = { !state.isProtected(it) },
                     )
                 }
                 if (state.loading && state.entries.isNotEmpty()) {
@@ -221,8 +242,17 @@ fun BrowserScreen(
     toDelete?.let { entry ->
         AlertDialog(
             onDismissRequest = { toDelete = null },
-            title = { Text("Löschen?") },
-            text = { Text("„${entry.name}“ wird von der Festplatte gelöscht. Das kann nicht rückgängig gemacht werden.") },
+            title = { Text(if (entry.isDirectory) "Ordner löschen?" else "Löschen?") },
+            text = {
+                Text(
+                    if (entry.isDirectory) {
+                        "Der Ordner „${entry.name}“ wird mit allen Dateien und Unterordnern darin von der Festplatte " +
+                            "gelöscht. Das kann nicht rückgängig gemacht werden."
+                    } else {
+                        "„${entry.name}“ wird von der Festplatte gelöscht. Das kann nicht rückgängig gemacht werden."
+                    },
+                )
+            },
             confirmButton = {
                 Button(onClick = { toDelete = null; state.delete(entry) }) { Text("Löschen") }
             },
@@ -286,7 +316,11 @@ private fun ConnectionSwitcher(
 }
 
 @Composable
-private fun Breadcrumbs(path: String, onNavigate: (String) -> Unit) {
+private fun Breadcrumbs(
+    crumbs: List<Pair<String, String>>,
+    onNavigate: (String) -> Unit,
+    onHome: () -> Unit,
+) {
     Row(
         Modifier
             .fillMaxWidth()
@@ -294,12 +328,12 @@ private fun Breadcrumbs(path: String, onNavigate: (String) -> Unit) {
             .padding(horizontal = 12.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        IconButton(onClick = { onNavigate("/") }) {
-            Icon(Icons.Filled.Home, contentDescription = "Hauptordner")
+        IconButton(onClick = onHome) {
+            Icon(Icons.Filled.Home, contentDescription = "Startordner")
         }
-        RemotePath.segments(path).forEachIndexed { i, (label, full) ->
+        crumbs.forEachIndexed { i, (label, full) ->
             Icon(Icons.Filled.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
-            val last = i == RemotePath.segments(path).lastIndex
+            val last = i == crumbs.lastIndex
             Text(
                 label,
                 modifier = Modifier
@@ -315,7 +349,13 @@ private fun Breadcrumbs(path: String, onNavigate: (String) -> Unit) {
 }
 
 @Composable
-private fun ShareBanner(count: Int, target: String, onUpload: () -> Unit, onCancel: () -> Unit) {
+private fun ShareBanner(
+    count: Int,
+    target: String,
+    onUpload: () -> Unit,
+    onCancel: () -> Unit,
+    canUploadHere: Boolean,
+) {
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
@@ -325,10 +365,10 @@ private fun ShareBanner(count: Int, target: String, onUpload: () -> Unit, onCanc
                 if (count == 1) "1 Datei zum Hochladen" else "$count Dateien zum Hochladen",
                 style = MaterialTheme.typography.titleMedium,
             )
-            Text("Öffne den Zielordner und tippe auf „Hier hochladen“.")
+            Text(if (canUploadHere) "Öffne den Zielordner und tippe auf „Hier hochladen“." else "Öffne zuerst einen Ordner.")
             Text("Ziel: $target", style = MaterialTheme.typography.bodySmall)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = onUpload) {
+                Button(onClick = onUpload, enabled = canUploadHere) {
                     Icon(Icons.AutoMirrored.Filled.DriveFileMove, null)
                     Spacer(Modifier.width(8.dp))
                     Text("Hier hochladen")
@@ -346,6 +386,7 @@ private fun FileList(
     onDownload: (RemoteEntry) -> Unit,
     onRename: (RemoteEntry) -> Unit,
     onDelete: (RemoteEntry) -> Unit,
+    canEdit: (RemoteEntry) -> Boolean,
 ) {
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
         items(entries, key = { it.path }) { entry ->
@@ -379,7 +420,9 @@ private fun FileList(
                     ).joinToString(" · ")
                     if (details.isNotEmpty()) Text(details)
                 },
-                trailingContent = {
+                trailingContent = trailing@{
+                    // A picked folder on the start screen has no actions (no rename/delete, no download).
+                    if (entry.isDirectory && !canEdit(entry)) return@trailing
                     Box {
                         IconButton(onClick = { menu = true }) {
                             Icon(Icons.Filled.MoreVert, contentDescription = "Aktionen für ${entry.name}")
@@ -397,12 +440,12 @@ private fun FileList(
                                     onClick = { menu = false; onDownload(entry) },
                                 )
                             }
-                            DropdownMenuItem(
+                            if (canEdit(entry)) DropdownMenuItem(
                                 text = { Text("Umbenennen") },
                                 leadingIcon = { Icon(Icons.Filled.Edit, null) },
                                 onClick = { menu = false; onRename(entry) },
                             )
-                            DropdownMenuItem(
+                            if (canEdit(entry)) DropdownMenuItem(
                                 text = { Text("Löschen") },
                                 leadingIcon = { Icon(Icons.Filled.Delete, null) },
                                 onClick = { menu = false; onDelete(entry) },

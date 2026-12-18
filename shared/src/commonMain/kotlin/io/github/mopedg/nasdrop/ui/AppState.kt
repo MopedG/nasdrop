@@ -5,6 +5,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import io.github.mopedg.nasdrop.core.CertificateInfo
 import io.github.mopedg.nasdrop.core.ConnectionStore
+import io.github.mopedg.nasdrop.core.FolderScope
 import io.github.mopedg.nasdrop.core.FtpsSession
 import io.github.mopedg.nasdrop.core.LocalSource
 import io.github.mopedg.nasdrop.core.NasClient
@@ -28,6 +29,9 @@ import kotlinx.coroutines.withContext
 sealed interface Screen {
     data class Setup(val editing: NasConnection?) : Screen
     data object Browser : Screen
+
+    /** Pick which folders of the drive are shown. */
+    data object Folders : Screen
 }
 
 sealed interface TestResult {
@@ -76,6 +80,14 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
 
     val activeConnection: NasConnection? get() = store.selected
 
+    val folderScope: FolderScope get() = activeConnection?.scope ?: FolderScope(emptyList())
+
+    /** False on the virtual home screen that only lists the picked folders. */
+    val canWriteHere: Boolean get() = !folderScope.isVirtualRoot(currentPath)
+
+    /** Picked folders themselves can't be renamed or deleted from inside the app. */
+    fun isProtected(entry: RemoteEntry) = entry.path in folderScope.folders
+
     init {
         transfers.onUploadFinished = { connectionId, dir ->
             scope.launch {
@@ -107,6 +119,7 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
     }
 
     fun finishSetup(connection: NasConnection) {
+        val isNew = store.find(connection.id) == null
         store.update { s ->
             val list = if (s.connections.any { it.id == connection.id }) {
                 s.connections.map { if (it.id == connection.id) connection else it }
@@ -117,6 +130,8 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
         }
         screen = Screen.Browser
         connectActive()
+        // New FritzBox: ask right away which folders should be visible (can be skipped).
+        if (isNew) screen = Screen.Folders
     }
 
     fun addConnection() {
@@ -172,7 +187,7 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
         val connection = activeConnection ?: return
         closeClient()
         client = NasClient(connection)
-        openDir(store.state.value.lastPaths[connection.id] ?: "/")
+        openDir(connection.scope.startPath(store.state.value.lastPaths[connection.id]))
     }
 
     private fun closeClient() {
@@ -183,14 +198,22 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
 
     // ---------- Browsing ----------
 
-    fun openDir(path: String, showSpinner: Boolean = true) {
+    fun openDir(requested: String, showSpinner: Boolean = true) {
         val c = client ?: return
+        // From the store, not c.connection: the folder selection can change while connected.
+        val folders = folderScope
+        val path = if (folders.contains(requested)) FolderScope.normalize(requested) else folders.home
         loadJob?.cancel()
         if (path != currentPath) entries = emptyList()
         currentPath = path
         browseError = null
-        if (showSpinner) loading = true
         store.update { it.copy(lastPaths = it.lastPaths + (c.connection.id to path)) }
+        if (folders.isVirtualRoot(path)) {
+            loading = false
+            entries = folders.virtualEntries()
+            return
+        }
+        if (showSpinner) loading = true
         loadJob = scope.launch {
             try {
                 val list = c.list(path)
@@ -218,12 +241,44 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
             screen = Screen.Browser
             return true
         }
-        val parent = RemotePath.parent(currentPath) ?: return false
+        if (s is Screen.Folders) {
+            screen = Screen.Browser
+            return true
+        }
+        val parent = folderScope.parent(currentPath) ?: return false
         openDir(parent)
         return true
     }
 
+    // ---------- Visible folders ----------
+
+    fun openFolderSettings() {
+        if (activeConnection != null) screen = Screen.Folders
+    }
+
+    fun closeFolderSettings() {
+        screen = Screen.Browser
+    }
+
+    /** Subfolders of [path] on the whole drive, ignoring the current folder selection. */
+    suspend fun listAllFolders(path: String): List<RemoteEntry> {
+        val c = client ?: throw IllegalStateException("Nicht verbunden")
+        return c.list(path).filter { it.isDirectory }
+    }
+
+    fun saveVisibleFolders(folders: List<String>) {
+        val id = activeConnection?.id ?: return
+        val normalized = FolderScope(folders).folders
+        store.update { s ->
+            s.copy(connections = s.connections.map { if (it.id == id) it.copy(visibleFolders = normalized) else it })
+        }
+        screen = Screen.Browser
+        val scopeNow = folderScope
+        openDir(if (scopeNow.contains(currentPath)) currentPath else scopeNow.home)
+    }
+
     fun createFolder(name: String) {
+        if (!canWriteHere) return
         val c = client ?: return
         val clean = name.trim().replace("/", "-")
         if (clean.isEmpty()) return
@@ -239,20 +294,30 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
     }
 
     fun delete(entry: RemoteEntry) {
+        if (isProtected(entry)) return
         val c = client ?: return
         scope.launch {
             try {
-                c.delete(entry.path, entry.isDirectory)
-                refresh()
+                if (entry.isDirectory) {
+                    _messages.tryEmit("„${entry.name}“ wird gelöscht …")
+                    val files = c.deleteRecursively(entry.path)
+                    _messages.tryEmit(
+                        "Ordner „${entry.name}“ gelöscht" + if (files > 0) " ($files ${if (files == 1) "Datei" else "Dateien"})" else "",
+                    )
+                } else {
+                    c.delete(entry.path, isDirectory = false)
+                }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                val hint = if (entry.isDirectory) " (Nur leere Ordner können gelöscht werden.)" else ""
-                _messages.tryEmit("Löschen fehlgeschlagen: ${e.toUserMessage()}$hint")
+                _messages.tryEmit("Löschen fehlgeschlagen: ${e.toUserMessage()}")
+            } finally {
+                refresh()
             }
         }
     }
 
     fun rename(entry: RemoteEntry, newName: String) {
+        if (isProtected(entry)) return
         val c = client ?: return
         val clean = newName.trim().replace("/", "-")
         if (clean.isEmpty() || clean == entry.name) return
@@ -272,6 +337,10 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
     fun upload(sources: List<LocalSource>) {
         val connection = activeConnection ?: return
         if (sources.isEmpty()) return
+        if (!canWriteHere) {
+            _messages.tryEmit("Bitte öffne zuerst einen Ordner, in den hochgeladen werden soll.")
+            return
+        }
         transfers.enqueueUploads(connection.id, currentPath, sources)
         _messages.tryEmit(
             if (sources.size == 1) "„${sources[0].name}“ wird hochgeladen" else "${sources.size} Dateien werden hochgeladen",
@@ -293,6 +362,10 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
     }
 
     fun uploadShareHere() {
+        if (!canWriteHere) {
+            _messages.tryEmit("Bitte öffne zuerst einen Ordner, in den hochgeladen werden soll.")
+            return
+        }
         upload(pendingShare)
         pendingShare = emptyList()
     }

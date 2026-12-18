@@ -30,6 +30,7 @@ fun NasDropApp(
             when (val screen = state.screen) {
                 is Screen.Setup -> SetupScreen(state, screen.editing, snackbar)
                 Screen.Browser -> BrowserScreen(state, snackbar, onPickFiles, onPickMedia)
+                Screen.Folders -> FolderPickerScreen(state, snackbar)
             }
         }
     }

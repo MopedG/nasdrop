@@ -17,6 +17,7 @@ class NasClient(val connection: NasConnection) {
     suspend fun list(path: String) = run { it.list(path) }
     suspend fun makeDirectory(path: String) = run { it.makeDirectory(path) }
     suspend fun delete(path: String, isDirectory: Boolean) = run { it.delete(path, isDirectory) }
+    suspend fun deleteRecursively(path: String) = run { it.deleteRecursively(path) }
     suspend fun rename(from: String, to: String) = run { it.rename(from, to) }
 
     suspend fun close() = withContext(Dispatchers.IO) {

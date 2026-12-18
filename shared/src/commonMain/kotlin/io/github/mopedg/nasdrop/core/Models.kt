@@ -15,7 +15,11 @@ data class NasConnection(
     val password: String,
     /** SHA-256 of a self-signed certificate the user confirmed ("trust on first use"). */
     val pinnedCertSha256: String? = null,
-)
+    /** Folders shown in the app; empty = the whole drive. See [FolderScope]. */
+    val visibleFolders: List<String> = emptyList(),
+) {
+    val scope: FolderScope get() = FolderScope(visibleFolders)
+}
 
 data class RemoteEntry(
     val name: String,

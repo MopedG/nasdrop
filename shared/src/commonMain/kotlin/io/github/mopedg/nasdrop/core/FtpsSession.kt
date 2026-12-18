@@ -24,7 +24,8 @@ class FtpsSession private constructor(private val ftp: FTPSClient) : Closeable {
 
     private val supportsMlsd = runCatching { ftp.hasFeature("MLST") }.getOrDefault(false)
 
-    fun list(path: String): List<RemoteEntry> {
+    /** @param includePartFiles also return unfinished NasDrop uploads (needed to empty a folder). */
+    fun list(path: String, includePartFiles: Boolean = false): List<RemoteEntry> {
         val files: Array<FTPFile> = if (supportsMlsd) {
             ftp.mlistDir(path)
         } else {
@@ -36,7 +37,7 @@ class FtpsSession private constructor(private val ftp: FTPSClient) : Closeable {
             .filterNotNull()
             .map { it to it.name.substringAfterLast('/') }
             .filter { (_, name) -> name.isNotEmpty() && name != "." && name != ".." }
-            .filterNot { (_, name) -> name.endsWith(PART_SUFFIX) }
+            .filterNot { (_, name) -> !includePartFiles && name.endsWith(PART_SUFFIX) }
             .map { (f, name) ->
                 RemoteEntry(
                     name = name,
@@ -66,6 +67,24 @@ class FtpsSession private constructor(private val ftp: FTPSClient) : Closeable {
     fun delete(path: String, isDirectory: Boolean) {
         val ok = if (isDirectory) ftp.removeDirectory(path) else ftp.deleteFile(path)
         if (!ok) throw remoteError()
+    }
+
+    /** Deletes a folder with everything in it. [onDeleted] gets the number of files removed so far. */
+    fun deleteRecursively(path: String, onDeleted: (Int) -> Unit = {}): Int {
+        var count = 0
+        fun walk(dir: String) {
+            for (entry in list(dir, includePartFiles = true)) {
+                if (entry.isDirectory) {
+                    walk(entry.path)
+                } else {
+                    delete(entry.path, isDirectory = false)
+                    onDeleted(++count)
+                }
+            }
+            delete(dir, isDirectory = true)
+        }
+        walk(path)
+        return count
     }
 
     fun deleteQuietly(path: String) {

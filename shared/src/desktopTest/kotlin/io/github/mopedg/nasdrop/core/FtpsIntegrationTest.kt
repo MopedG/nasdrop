@@ -82,6 +82,18 @@ class FtpsIntegrationTest {
     }
 
     @Test
+    fun deletesFolderWithContents() {
+        if (port == null) return
+        File(root, "Weg/Unter/Tiefer").mkdirs()
+        File(root, "Weg/a.txt").writeText("a")
+        File(root, "Weg/Unter/b.txt").writeText("b")
+        File(root, "Weg/Unter/Tiefer/.c.txt.nasdrop-part").writeText("halb")
+        val files = FtpsSession.open(pinned()).use { it.deleteRecursively("/Weg") }
+        assertEquals(3, files)
+        assertTrue(!File(root, "Weg").exists())
+    }
+
+    @Test
     fun uploadResumesAfterConnectionLossAndAvoidsNameClash() = runBlocking {
         if (port == null) return@runBlocking
         val connection = pinned()
