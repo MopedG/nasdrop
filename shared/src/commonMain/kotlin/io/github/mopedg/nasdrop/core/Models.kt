@@ -35,6 +35,9 @@ interface LocalSource {
 
     /** Size in bytes, or -1 if unknown. */
     val size: Long
+
+    /** When the file was taken or last changed; kept on the drive if the server allows it. */
+    val modifiedMillis: Long? get() = null
     fun open(): InputStream
 }
 

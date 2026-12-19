@@ -17,7 +17,12 @@ data class StoredState(
     val design: Design = Design.CLASSIC,
     /** Android: show progress (with a bar) as a notification while jobs run. */
     val progressNotification: Boolean = true,
+    val sortOrder: SortOrder = SortOrder.NAME,
 )
+
+/** Order of files in a folder; folders always come first. */
+@Serializable
+enum class SortOrder { NAME, NEWEST, OLDEST, LARGEST }
 
 /** Look of the app, chosen in the settings. */
 @Serializable

@@ -239,6 +239,26 @@ class FtpsIntegrationTest {
         assertEquals("hallo", File(root, "Ziel/neu.txt").readText())
     }
 
+    @Test
+    fun uploadKeepsTheFileDate() = runBlocking {
+        if (port == null) return@runBlocking
+        val connection = pinned()
+        File(root, "Datum").mkdirs()
+        val taken = 1_623_758_400_000L // 15.06.2021 12:00 UTC
+        val manager = TransferManager(scope, FakeServices(), { connection }) {}
+        val photo = object : LocalSource {
+            override val name = "foto.jpg"
+            override val size = 3L
+            override val modifiedMillis = taken
+            override fun open(): InputStream = ByteArrayInputStream("abc".toByteArray())
+        }
+        manager.enqueueUploads(connection.id, "/Datum", listOf(photo))
+        withTimeout(30_000) { manager.items.first { l -> l.any { it.status == TransferStatus.DONE } } }
+        assertEquals(taken, File(root, "Datum/foto.jpg").lastModified())
+        val listed = FtpsSession.open(connection).use { it.list("/Datum") }.single()
+        assertEquals(taken, listed.modifiedMillis)
+    }
+
     private fun bytesSource(name: String, data: ByteArray) = object : LocalSource {
         override val name = name
         override val size = data.size.toLong()

@@ -393,7 +393,10 @@ class TransferManager(
                 throw IOException("Hochgeladene Größe passt nicht ($uploaded von ${t.totalBytes} Bytes)")
             }
         }
-        session.rename(partPath, RemotePath.join(spec.dir, finalName))
+        val finalPath = RemotePath.join(spec.dir, finalName)
+        session.rename(partPath, finalPath)
+        // Keep the photo's own date, so sorting by date works (otherwise it's the upload time).
+        spec.source.modifiedMillis?.takeIf { it > 0 }?.let { session.setModified(finalPath, it) }
         onRemoteChanged?.invoke(t.connectionId, spec.dir)
     }
 

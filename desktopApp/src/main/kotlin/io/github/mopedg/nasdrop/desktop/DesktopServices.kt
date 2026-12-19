@@ -46,6 +46,7 @@ class DesktopServices : PlatformServices {
 class FileSource(private val file: File) : LocalSource {
     override val name: String = file.name
     override val size: Long = file.length()
+    override val modifiedMillis: Long? = file.lastModified().takeIf { it > 0 }
     override fun open(): InputStream = file.inputStream()
 }
 

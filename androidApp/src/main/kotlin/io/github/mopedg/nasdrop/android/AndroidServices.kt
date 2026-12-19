@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.security.keystore.KeyGenParameterSpec
@@ -92,6 +93,7 @@ class UriSource(
     private val uri: Uri,
     override val name: String,
     override val size: Long,
+    override val modifiedMillis: Long? = null,
 ) : LocalSource {
     override fun open(): InputStream =
         context.contentResolver.openInputStream(uri) ?: throw IOException("Datei „$name“ kann nicht gelesen werden")
@@ -111,7 +113,23 @@ class UriSource(
                         }
                     }
             }
-            return UriSource(context, uri, (name ?: fallbackName(context, uri)).replace('/', '_'), size)
+            return UriSource(context, uri, (name ?: fallbackName(context, uri)).replace('/', '_'), size, dateOf(context, uri))
+        }
+
+        /**
+         * When the photo was taken, else when the file was last changed. Which column exists depends on
+         * the app that shared the file (photo picker, gallery, file manager), so each is tried alone.
+         */
+        private fun dateOf(context: Context, uri: Uri): Long? {
+            fun read(column: String, scale: Long): Long? = runCatching {
+                context.contentResolver.query(uri, arrayOf(column), null, null, null)?.use { c ->
+                    val i = c.getColumnIndex(column)
+                    if (c.moveToFirst() && i >= 0 && !c.isNull(i)) c.getLong(i) * scale else null
+                }
+            }.getOrNull()?.takeIf { it > 0 }
+            return read(MediaStore.MediaColumns.DATE_TAKEN, 1)
+                ?: read(DocumentsContract.Document.COLUMN_LAST_MODIFIED, 1)
+                ?: read(MediaStore.MediaColumns.DATE_MODIFIED, 1000)
         }
 
         /** Used when the sharing app does not tell us the file name, e.g. "NasDrop_20261213_144210_123.jpg". */

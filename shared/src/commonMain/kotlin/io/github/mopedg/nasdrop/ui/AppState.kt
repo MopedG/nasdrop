@@ -13,6 +13,7 @@ import io.github.mopedg.nasdrop.core.NasConnection
 import io.github.mopedg.nasdrop.core.PlatformServices
 import io.github.mopedg.nasdrop.core.RemoteEntry
 import io.github.mopedg.nasdrop.core.RemotePath
+import io.github.mopedg.nasdrop.core.SortOrder
 import io.github.mopedg.nasdrop.core.Design
 import io.github.mopedg.nasdrop.core.TransferKind
 import io.github.mopedg.nasdrop.core.TransferManager
@@ -65,6 +66,33 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
         private set
     var entries by mutableStateOf<List<RemoteEntry>>(emptyList())
         private set
+
+    var typeFilter by mutableStateOf(TypeFilter.ALL)
+        private set
+    var dateFilter by mutableStateOf<DateFilter>(DateFilter.All)
+        private set
+    val isFiltered get() = typeFilter != TypeFilter.ALL || dateFilter != DateFilter.All
+
+    /** [entries] sorted and filtered as chosen above the list. */
+    val shownEntries: List<RemoteEntry>
+        get() = if (folderScope.isVirtualRoot(currentPath)) {
+            entries
+        } else {
+            arrange(entries, store.state.value.sortOrder, typeFilter, dateFilter)
+        }
+
+    fun setSortOrder(order: SortOrder) {
+        store.update { it.copy(sortOrder = order) }
+    }
+
+    fun updateFilter(type: TypeFilter = typeFilter, date: DateFilter = dateFilter) {
+        typeFilter = type
+        dateFilter = date
+        clearSelection()
+    }
+
+    fun resetFilter() = updateFilter(TypeFilter.ALL, DateFilter.All)
+
     var loading by mutableStateOf(false)
         private set
     var browseError by mutableStateOf<String?>(null)
@@ -476,7 +504,7 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
     }
 
     fun selectAll(exclude: (RemoteEntry) -> Boolean = { false }) {
-        selection = entries.filterNot(exclude).map { it.path }.toSet()
+        selection = shownEntries.filterNot(exclude).map { it.path }.toSet()
     }
 
     fun clearSelection() {

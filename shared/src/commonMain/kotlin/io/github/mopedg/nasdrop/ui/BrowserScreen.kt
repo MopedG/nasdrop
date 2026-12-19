@@ -262,6 +262,11 @@ fun BrowserScreen(
 
             TransfersPanel(state.transfers, Modifier.padding(horizontal = 16.dp))
 
+            val shown = state.shownEntries
+            if (!state.folderScope.isVirtualRoot(state.currentPath) && (state.entries.isNotEmpty() || state.isFiltered)) {
+                SortFilterBar(state, stored.sortOrder, Modifier.padding(bottom = 4.dp))
+            }
+
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 when {
                     state.loading && state.entries.isEmpty() ->
@@ -289,6 +294,20 @@ fun BrowserScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
 
+                    shown.isEmpty() ->
+                        Column(
+                            Modifier.align(Alignment.Center).padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text(
+                                "Hier passt nichts zum Filter.",
+                                textAlign = TextAlign.Center,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            OutlinedButton(onClick = state::resetFilter) { Text("Filter aus") }
+                        }
+
                     else -> {
                         val actions = EntryActions(
                             onOpen = { if (it.isDirectory) state.openDir(it.path) else state.open(it) },
@@ -304,9 +323,9 @@ fun BrowserScreen(
                             onToggleSelect = state::toggleSelection,
                         )
                         if (stored.gridView) {
-                            FileGrid(state, state.entries, actions)
+                            FileGrid(state, shown, actions)
                         } else {
-                            FileList(state, state.entries, actions)
+                            FileList(state, shown, actions)
                         }
                     }
                 }

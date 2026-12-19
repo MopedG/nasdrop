@@ -197,6 +197,17 @@ class FtpsSession private constructor(private val ftp: FTPSClient, useMlsd: Bool
         if (!ftp.rename(from, to)) throw remoteError()
     }
 
+    /** Sets the file date (MFMT). Servers without MFMT just keep the upload time; returns false then. */
+    fun setModified(path: String, millis: Long): Boolean = try {
+        val stamp = java.time.format.DateTimeFormatter.ofPattern("yyyyMMddHHmmss")
+            .withZone(java.time.ZoneOffset.UTC)
+            .format(java.time.Instant.ofEpochMilli(millis))
+        ftp.setModificationTime(path, stamp)
+    } catch (e: IOException) {
+        // The file is already in place; a lost date is no reason to upload it again.
+        false
+    }
+
     /** Uploads [input] to [remotePath]; with [append] the bytes are added to an existing (partial) file. */
     fun upload(input: InputStream, remotePath: String, append: Boolean, onBytes: (Long) -> Unit) {
         val out = (if (append) ftp.appendFileStream(remotePath) else ftp.storeFileStream(remotePath))
