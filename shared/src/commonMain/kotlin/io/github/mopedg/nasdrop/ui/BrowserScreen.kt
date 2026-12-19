@@ -98,6 +98,7 @@ fun BrowserScreen(
     var toDelete by remember { mutableStateOf<List<RemoteEntry>?>(null) }
     var toRename by remember { mutableStateOf<RemoteEntry?>(null) }
     var toMove by remember { mutableStateOf<List<RemoteEntry>?>(null) }
+    var toMoveContents by remember { mutableStateOf<RemoteEntry?>(null) }
     val modern = isModern
     val jobs by state.transfers.items.collectAsState()
     val deletingPaths = jobs
@@ -165,6 +166,11 @@ fun BrowserScreen(
                                     text = { Text("Diesen Ordner umbenennen") },
                                     leadingIcon = { Icon(Icons.Filled.Edit, null) },
                                     onClick = { menu = false; toRename = current },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Inhalt dieses Ordners verschieben") },
+                                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.DriveFileMove, null) },
+                                    onClick = { menu = false; toMoveContents = current },
                                 )
                             }
                             DropdownMenuItem(
@@ -289,6 +295,7 @@ fun BrowserScreen(
                             onDownload = state::download,
                             onRename = { toRename = it },
                             onMove = { toMove = listOf(it) },
+                            onMoveContents = { toMoveContents = it },
                             onDelete = { toDelete = listOf(it) },
                             onLoadPreviews = { state.loadPreviews(listOf(it)) },
                             canEdit = { true },
@@ -337,6 +344,16 @@ fun BrowserScreen(
             start = state.currentPath,
             onMove = { target -> toMove = null; state.move(items, target) },
             onDismiss = { toMove = null },
+        )
+    }
+    toMoveContents?.let { folder ->
+        MoveDialog(
+            state = state,
+            items = listOf(folder),
+            start = RemotePath.parent(folder.path) ?: "/",
+            contents = true,
+            onMove = { target -> toMoveContents = null; state.moveContents(folder, target) },
+            onDismiss = { toMoveContents = null },
         )
     }
     toDelete?.let { items ->

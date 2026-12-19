@@ -43,11 +43,12 @@ import io.github.mopedg.nasdrop.core.toUserMessage
 import kotlinx.coroutines.CancellationException
 
 /**
- * Pick the folder [items] (all from one folder) should be moved to. Browses the whole drive, not only
+ * Pick the folder [items] (all from one folder) should be moved to. With [contents], [items] is one
+ * folder whose contents are moved (the folder is deleted afterwards). Browses the whole drive, not only
  * the visible folders, so things can also be moved up to the top level of the drive.
  */
 @Composable
-fun MoveDialog(state: AppState, items: List<RemoteEntry>, start: String, onMove: (String) -> Unit, onDismiss: () -> Unit) {
+fun MoveDialog(state: AppState, items: List<RemoteEntry>, start: String, contents: Boolean = false, onMove: (String) -> Unit, onDismiss: () -> Unit) {
     val entry = items.first()
     val folders = state.folderScope
     var path by remember { mutableStateOf(start) }
@@ -64,7 +65,7 @@ fun MoveDialog(state: AppState, items: List<RemoteEntry>, start: String, onMove:
             error = e.toUserMessage()
         }
     }
-    val from = RemotePath.parent(entry.path) ?: "/"
+    val from = if (contents) entry.path else RemotePath.parent(entry.path) ?: "/"
     val inside = items.any { it.isDirectory && (path == it.path || path.startsWith(it.path.trimEnd('/') + "/")) }
     // "/" on the FritzBox only lists the drives; nothing can be stored there.
     val isTop = path == "/"
@@ -76,7 +77,11 @@ fun MoveDialog(state: AppState, items: List<RemoteEntry>, start: String, onMove:
         onDismissRequest = onDismiss,
         title = {
             Text(
-                if (items.size == 1) "„${entry.name}“ verschieben" else "${items.size} Elemente verschieben",
+                when {
+                    contents -> "Inhalt von „${entry.name}“ verschieben"
+                    items.size == 1 -> "„${entry.name}“ verschieben"
+                    else -> "${items.size} Elemente verschieben"
+                },
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -126,6 +131,7 @@ fun MoveDialog(state: AppState, items: List<RemoteEntry>, start: String, onMove:
                 Text(
                     when {
                         isTop -> "Öffne die Festplatte oder einen Ordner darin."
+                        contents && inside -> "Der Inhalt kann nicht in den Ordner selbst oder einen Unterordner davon verschoben werden."
                         path == from -> if (items.size == 1) "„${entry.name}“ liegt schon hier." else "Die liegen schon hier."
                         inside -> "Ein Ordner kann nicht in sich selbst verschoben werden."
                         outsideVisible && items.all { it.isDirectory } ->
@@ -135,7 +141,7 @@ fun MoveDialog(state: AppState, items: List<RemoteEntry>, start: String, onMove:
                         outsideVisible -> "Ziel: $path\nLiegt außerhalb deiner sichtbaren Ordner – verschobene Ordner werden " +
                             "automatisch sichtbar gemacht, Dateien zeigt die App dort aber nicht an."
                         else -> "Ziel: $path"
-                    },
+                    } + if (contents && canMoveHere) "\n„${entry.name}“ wird danach gelöscht, wenn er leer ist." else "",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

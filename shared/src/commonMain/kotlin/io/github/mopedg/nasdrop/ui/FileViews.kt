@@ -78,6 +78,7 @@ class EntryActions(
     val onDownload: (RemoteEntry) -> Unit,
     val onRename: (RemoteEntry) -> Unit,
     val onMove: (RemoteEntry) -> Unit,
+    val onMoveContents: (RemoteEntry) -> Unit = {},
     val onDelete: (RemoteEntry) -> Unit,
     val onLoadPreviews: (RemoteEntry) -> Unit = {},
     val canEdit: (RemoteEntry) -> Boolean,
@@ -374,6 +375,11 @@ private fun EntryMenu(expanded: Boolean, onDismiss: () -> Unit, entry: RemoteEnt
                 text = { Text("Verschieben …") },
                 leadingIcon = { Icon(Icons.AutoMirrored.Filled.DriveFileMove, null) },
                 onClick = { onDismiss(); actions.onMove(entry) },
+            )
+            if (entry.isDirectory) DropdownMenuItem(
+                text = { Text("Inhalt verschieben …") },
+                leadingIcon = { Icon(Icons.AutoMirrored.Filled.DriveFileMove, null) },
+                onClick = { onDismiss(); actions.onMoveContents(entry) },
             )
             if (actions.canDelete(entry)) DropdownMenuItem(
                 text = { Text("Löschen") },

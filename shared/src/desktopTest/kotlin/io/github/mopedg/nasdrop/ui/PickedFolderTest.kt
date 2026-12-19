@@ -42,14 +42,7 @@ class PickedFolderTest {
 
     private fun dir(path: String) = RemoteEntry(path.substringAfterLast('/'), path, isDirectory = true, size = -1, modifiedMillis = null)
 
-    @Test
-    fun renameMoveAndDeleteKeepVisibleFoldersInStep() = runBlocking {
-        if (port == null || root == null) return@runBlocking
-        File(root, "Platte/A/Sub").mkdirs()
-        File(root, "Platte/A/Sub/x.txt").writeText("x")
-        File(root, "Platte/B").mkdirs()
-        File(root, "Platte/B/y.txt").writeText("y")
-
+    private fun newState(port: Int, visible: List<String>): AppState {
         val pin = try {
             FtpsSession.open(NasConnection("t", "T", "localhost", port, "nasdrop", "geheim")).close()
             null
@@ -58,8 +51,8 @@ class PickedFolderTest {
         }
         val saved = """{"connections":[{"id":"t","name":"Test","host":"localhost","port":$port,
             "username":"nasdrop","password":"geheim","pinnedCertSha256":"$pin",
-            "visibleFolders":["/Platte/A","/Platte/B"]}],"selectedId":"t"}"""
-        val state = AppState(
+            "visibleFolders":[${visible.joinToString(",") { "\"$it\"" }}]}],"selectedId":"t"}"""
+        return AppState(
             object : PlatformServices {
                 override val secureStorage = object : SecureStorage {
                     override fun load() = saved
@@ -71,6 +64,16 @@ class PickedFolderTest {
             },
             scope,
         )
+    }
+
+    @Test
+    fun renameMoveAndDeleteKeepVisibleFoldersInStep() = runBlocking {
+        if (port == null || root == null) return@runBlocking
+        File(root, "Platte/A/Sub").mkdirs()
+        File(root, "Platte/A/Sub/x.txt").writeText("x")
+        File(root, "Platte/B").mkdirs()
+        File(root, "Platte/B/y.txt").writeText("y")
+        val state = newState(port, listOf("/Platte/A", "/Platte/B"))
         fun visible() = state.store.find("t")!!.visibleFolders
 
         state.rename(dir("/Platte/A"), "A2")
@@ -86,5 +89,41 @@ class PickedFolderTest {
         until("deleted picked folder removed") { "/Platte/B" !in visible() }
         assertFalse(File(root, "Platte/B").exists())
         assertEquals(listOf("/Platte/A2", "/Platte/Sub"), visible())
+    }
+
+    @Test
+    fun moveContentsEmptiesAndDeletesTheFolder() = runBlocking {
+        if (port == null || root == null) return@runBlocking
+        File(root, "Disk/Ziel").mkdirs()
+        File(root, "Disk/Ziel/.nomedia").writeText("")
+        File(root, "Disk/Alt/Unter").mkdirs()
+        File(root, "Disk/Alt/Unter/u.jpg").writeText("u")
+        File(root, "Disk/Alt/a.jpg").writeText("a")
+        File(root, "Disk/Alt/.nomedia").writeText("")
+        // Same name as the folder itself, moved up into the parent.
+        File(root, "Disk/Doppelt/Doppelt").mkdirs()
+        File(root, "Disk/Doppelt/Doppelt/d.txt").writeText("d")
+        File(root, "Disk/Doppelt/e.txt").writeText("e")
+        // A clash: the folder must stay.
+        File(root, "Disk/Konflikt").mkdirs()
+        File(root, "Disk/Konflikt/a.jpg").writeText("other")
+        File(root, "Disk/Konflikt/k.txt").writeText("k")
+        val state = newState(port, listOf("/Disk"))
+
+        state.moveContents(dir("/Disk/Alt"), "/Disk/Ziel")
+        until("Alt deleted") { !File(root, "Disk/Alt").exists() }
+        assertTrue(File(root, "Disk/Ziel/a.jpg").exists())
+        assertTrue(File(root, "Disk/Ziel/Unter/u.jpg").exists())
+
+        state.moveContents(dir("/Disk/Doppelt"), "/Disk")
+        until("Doppelt flattened") { File(root, "Disk/e.txt").exists() }
+        until("inner folder in place") { File(root, "Disk/Doppelt/d.txt").exists() }
+        assertFalse(File(root, "Disk/.Doppelt.nasdrop-move").exists())
+
+        state.moveContents(dir("/Disk/Konflikt"), "/Disk/Ziel")
+        until("k moved") { File(root, "Disk/Ziel/k.txt").exists() }
+        delay(500)
+        assertTrue(File(root, "Disk/Konflikt/a.jpg").exists())
+        assertEquals("a", File(root, "Disk/Ziel/a.jpg").readText())
     }
 }

@@ -24,6 +24,10 @@ class NasClient(val connection: NasConnection, private val replyTimeoutMs: Int =
     suspend fun makeDirectory(path: String) = run { it.makeDirectory(path) }
     suspend fun rename(from: String, to: String) = run { it.rename(from, to) }
 
+    /** Like [list], but with hidden files (".nomedia", unfinished uploads) too. */
+    suspend fun listIncludingHidden(path: String) = run { it.list(path, includeHidden = true) }
+    suspend fun delete(path: String, isDirectory: Boolean) = run { it.delete(path, isDirectory) }
+
     suspend fun close() = withContext(Dispatchers.IO) {
         mutex.withLock {
             session?.close()

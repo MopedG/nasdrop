@@ -369,6 +369,19 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
             return RemoteEntry(RemotePath.name(currentPath), currentPath, isDirectory = true, size = -1, modifiedMillis = null)
         }
 
+    private fun removeVisiblePath(path: String) {
+        val id = activeConnection?.id ?: return
+        store.update { s ->
+            s.copy(
+                connections = s.connections.map { c ->
+                    if (c.id != id) return@map c
+                    val remaining = c.visibleFolders.filterNot { it == path || it.startsWith("$path/") }
+                    if (remaining.size == c.visibleFolders.size) c else c.copy(visibleFolders = remaining)
+                },
+            )
+        }
+    }
+
     private fun addVisibleFolders(paths: List<String>) {
         val id = activeConnection?.id ?: return
         store.update { s ->
@@ -538,6 +551,102 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 _messages.tryEmit("Verschieben fehlgeschlagen: ${e.toUserMessage()}")
+            }
+        }
+    }
+
+    /**
+     * Moves everything inside [folder] (hidden files too) into [targetDir] and then deletes the
+     * empty [folder]. Names that already exist in the target are skipped; then [folder] stays.
+     */
+    fun moveContents(folder: RemoteEntry, targetDir: String) {
+        val c = client ?: return
+        val target = FolderScope.normalize(targetDir)
+        val targetName = RemotePath.name(target).ifEmpty { "/" }
+        if (target == folder.path || target.startsWith(folder.path.trimEnd('/') + "/")) {
+            _messages.tryEmit("Der Inhalt kann nicht in den Ordner selbst oder einen Unterordner davon verschoben werden.")
+            return
+        }
+        clearSelection()
+        scope.launch {
+            var source = folder.path
+            try {
+                val parent = RemotePath.parent(folder.path) ?: "/"
+                var children = c.listIncludingHidden(source)
+                // Moving up into the parent where a child has the folder's own name ("A/A"):
+                // get the folder out of the way first.
+                if (target == parent && children.any { it.name.equals(folder.name, ignoreCase = true) }) {
+                    val temp = RemotePath.join(parent, ".${folder.name}.nasdrop-move")
+                    c.rename(source, temp)
+                    source = temp
+                    children = c.listIncludingHidden(source)
+                }
+                val taken = c.listIncludingHidden(target).map { it.name.lowercase() }.toSet()
+                var moved = 0
+                val skipped = ArrayList<String>()
+                val movedFolders = ArrayList<String>()
+                for (child in children) {
+                    val from = RemotePath.join(source, child.name)
+                    if (child.name.lowercase() in taken) {
+                        // The target has its own ".nomedia"; the old one can go.
+                        if (child.name == ".nomedia" && !child.isDirectory) c.delete(from, false) else skipped += child.name
+                        continue
+                    }
+                    val to = RemotePath.join(target, child.name)
+                    c.rename(from, to)
+                    if (!child.name.startsWith(".")) moved++
+                    if (child.isDirectory) {
+                        replaceVisiblePath(RemotePath.join(folder.path, child.name), to)
+                        movedFolders += to
+                    }
+                }
+                val emptied = skipped.isEmpty() && c.listIncludingHidden(source).isEmpty()
+                if (emptied) {
+                    c.delete(source, true)
+                    removeVisiblePath(folder.path)
+                } else if (source != folder.path) {
+                    c.rename(source, folder.path)
+                    source = folder.path
+                }
+                val text = buildList {
+                    add(
+                        when (moved) {
+                            0 -> "„${folder.name}“ war leer."
+                            1 -> "1 Element aus „${folder.name}“ nach „$targetName“ verschoben."
+                            else -> "$moved Elemente aus „${folder.name}“ nach „$targetName“ verschoben."
+                        },
+                    )
+                    if (emptied) {
+                        add("Der leere Ordner wurde gelöscht.")
+                    } else {
+                        add(
+                            "„${folder.name}“ bleibt, weil es in „$targetName“ schon gibt: " +
+                                skipped.joinToString(", ") + ".",
+                        )
+                    }
+                    val scopeNow = folderScope
+                    if (scopeNow.isRestricted && !scopeNow.contains(target)) {
+                        val newFolders = movedFolders.filterNot { RemotePath.name(it).startsWith(".") }
+                        if (newFolders.isNotEmpty()) {
+                            addVisibleFolders(newFolders)
+                            add(if (newFolders.size == 1) "Der Ordner ist jetzt einer deiner sichtbaren Ordner." else "Die Ordner sind jetzt sichtbare Ordner.")
+                        }
+                        if (moved > newFolders.size) add("Dateien dort zeigt die App nicht an, weil „$targetName“ nicht zu deinen sichtbaren Ordnern gehört.")
+                    }
+                }.joinToString(" ")
+                _messages.tryEmit(text)
+                val open = currentPath
+                if (emptied && (open == folder.path || open.startsWith(folder.path + "/"))) {
+                    openDir(if (folderScope.contains(target)) target else folderScope.home)
+                } else {
+                    refresh()
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                // Put a temporarily renamed folder back under its name.
+                if (source != folder.path) runCatching { c.rename(source, folder.path) }
+                _messages.tryEmit("Inhalt verschieben fehlgeschlagen: ${e.toUserMessage()}")
+                refresh()
             }
         }
     }
