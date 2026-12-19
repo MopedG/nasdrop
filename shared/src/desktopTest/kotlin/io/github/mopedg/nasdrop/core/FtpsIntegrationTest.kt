@@ -136,6 +136,27 @@ class FtpsIntegrationTest {
     }
 
     @Test
+    fun stuckServerTimesOutOnceAndOtherConnectionsKeepWorking() = runBlocking {
+        if (port == null || System.getenv("NASDROP_TEST_HANG") == null) return@runBlocking
+        File(root, "Klemmt/Unter").mkdirs()
+        File(root, "Klemmt/Unter/haengt.txt").writeText("x")
+        val connection = pinned()
+
+        val started = System.currentTimeMillis()
+        val e = assertFailsWith<IOException> {
+            FtpsSession.open(connection, replyTimeoutMs = 2_000).use { it.deleteRecursively("/Klemmt") }
+        }
+        val waited = System.currentTimeMillis() - started
+        assertTrue(e is java.net.SocketTimeoutException || e.cause is java.net.SocketTimeoutException, e.toString())
+        assertTrue(waited < 10_000, "waited $waited ms")
+
+        // Browsing on another connection still works.
+        val client = NasClient(connection, replyTimeoutMs = 2_000)
+        assertTrue(client.list("/").any { it.name == "Klemmt" })
+        client.close()
+    }
+
+    @Test
     fun uploadResumesAfterConnectionLossAndAvoidsNameClash() = runBlocking {
         if (port == null) return@runBlocking
         val connection = pinned()

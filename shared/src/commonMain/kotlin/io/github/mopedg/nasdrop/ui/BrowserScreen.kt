@@ -189,6 +189,20 @@ fun BrowserScreen(
                 )
             }
 
+            state.deleting?.let { progress ->
+                Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+                    Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(12.dp))
+                        Text(
+                            "„${progress.name}“ wird gelöscht …" +
+                                if (progress.filesDeleted > 0) " (${progress.filesDeleted} Dateien)" else "",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                }
+            }
+
             TransfersPanel(state.transfers, Modifier.padding(horizontal = 16.dp))
 
             Box(Modifier.weight(1f).fillMaxWidth()) {

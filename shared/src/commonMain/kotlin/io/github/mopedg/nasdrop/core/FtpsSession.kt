@@ -197,7 +197,9 @@ class FtpsSession private constructor(private val ftp: FTPSClient, useMlsd: Bool
         if (!ftp.completePendingCommand()) throw remoteError()
     }
 
+    /** Says goodbye politely, but never waits long for a server that stopped answering. */
     override fun close() {
+        runCatching { ftp.soTimeout = 3_000 }
         runCatching { if (ftp.isConnected) ftp.logout() }
         runCatching { ftp.disconnect() }
     }
@@ -225,8 +227,14 @@ class FtpsSession private constructor(private val ftp: FTPSClient, useMlsd: Bool
         private const val BUFFER_SIZE = 128 * 1024
 
         /** Connects, does the TLS handshake and logs in. Blocking. */
-        /** @param useMlsd false forces the old LIST command (for tests; servers without MLSD use it anyway). */
-        fun open(connection: NasConnection, useMlsd: Boolean = true): FtpsSession {
+        /** How long to wait for the server's answer to a command before giving up. */
+        const val REPLY_TIMEOUT_MS = 30_000
+
+        /**
+         * @param useMlsd false forces the old LIST command (for tests; servers without MLSD use it anyway).
+         * @param replyTimeoutMs see [REPLY_TIMEOUT_MS]; shorter in tests.
+         */
+        fun open(connection: NasConnection, useMlsd: Boolean = true, replyTimeoutMs: Int = REPLY_TIMEOUT_MS): FtpsSession {
             val trust = PinningTrustManager(connection.host, connection.pinnedCertSha256)
             val ftp = FTPSClient("TLS", false).apply {
                 setTrustManager(trust)
@@ -237,7 +245,7 @@ class FtpsSession private constructor(private val ftp: FTPSClient, useMlsd: Bool
                 enabledProtocols = arrayOf("TLSv1.2")
                 controlEncoding = "UTF-8"
                 connectTimeout = 20_000
-                defaultTimeout = 30_000
+                defaultTimeout = replyTimeoutMs
                 setDataTimeout(Duration.ofSeconds(60))
                 setControlKeepAliveTimeout(Duration.ofSeconds(20))
                 bufferSize = BUFFER_SIZE
@@ -250,7 +258,7 @@ class FtpsSession private constructor(private val ftp: FTPSClient, useMlsd: Bool
                 throw e
             }
             try {
-                ftp.soTimeout = 60_000
+                ftp.soTimeout = replyTimeoutMs
                 if (!FTPReply.isPositiveCompletion(ftp.replyCode)) {
                     throw RemoteException(ftp.replyCode, ftp.replyString.trim())
                 }

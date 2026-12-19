@@ -2,6 +2,7 @@ package io.github.mopedg.nasdrop.ui
 
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.darkColorScheme
@@ -24,7 +25,14 @@ fun NasDropApp(
     NasDropTheme {
         val snackbar = remember { SnackbarHostState() }
         LaunchedEffect(state) {
-            state.messages.collect { snackbar.showSnackbar(it) }
+            state.messages.collect { text ->
+                // Long messages (errors with advice) stay until dismissed, short ones go away by themselves.
+                snackbar.showSnackbar(
+                    text,
+                    withDismissAction = text.length > 60,
+                    duration = if (text.length > 60) SnackbarDuration.Indefinite else SnackbarDuration.Short,
+                )
+            }
         }
         Surface {
             when (val screen = state.screen) {

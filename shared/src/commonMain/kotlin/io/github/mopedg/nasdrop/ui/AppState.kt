@@ -34,6 +34,8 @@ sealed interface Screen {
     data object Folders : Screen
 }
 
+data class DeleteProgress(val name: String, val filesDeleted: Int)
+
 sealed interface TestResult {
     data object Ok : TestResult
     data class NeedsCertificate(val info: CertificateInfo) : TestResult
@@ -72,6 +74,10 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
 
     /** Files shared from another app, waiting for the user to pick a target folder. */
     var pendingShare by mutableStateOf<List<LocalSource>>(emptyList())
+        private set
+
+    /** A delete running in the background, shown above the file list. */
+    var deleting by mutableStateOf<DeleteProgress?>(null)
         private set
 
     /** Desktop: something is being dragged over the window. */
@@ -300,24 +306,51 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
         }
     }
 
+    /**
+     * Deletes on its own connection, so browsing stays usable while a big folder is removed or while
+     * the FritzBox takes long to answer.
+     */
     fun delete(entry: RemoteEntry) {
         if (isProtected(entry)) return
-        val c = client ?: return
+        val connection = activeConnection ?: return
+        if (deleting != null) {
+            _messages.tryEmit("Bitte warte, bis „${deleting?.name}“ gelöscht ist.")
+            return
+        }
+        deleting = DeleteProgress(entry.name, 0)
         scope.launch {
             try {
-                if (entry.isDirectory) {
-                    _messages.tryEmit("„${entry.name}“ wird gelöscht …")
-                    val files = c.deleteRecursively(entry.path)
-                    _messages.tryEmit(
-                        "Ordner „${entry.name}“ gelöscht" + if (files > 0) " ($files ${if (files == 1) "Datei" else "Dateien"})" else "",
-                    )
-                } else {
-                    c.delete(entry.path, isDirectory = false)
+                val files = withContext(Dispatchers.IO) {
+                    FtpsSession.open(connection).use { session ->
+                        if (entry.isDirectory) {
+                            session.deleteRecursively(entry.path) { n ->
+                                scope.launch { deleting = DeleteProgress(entry.name, n) }
+                            }
+                        } else {
+                            session.delete(entry.path, isDirectory = false)
+                            1
+                        }
+                    }
                 }
+                _messages.tryEmit(
+                    if (entry.isDirectory) {
+                        "Ordner „${entry.name}“ gelöscht" + if (files > 0) " ($files ${if (files == 1) "Datei" else "Dateien"})" else ""
+                    } else {
+                        "„${entry.name}“ gelöscht"
+                    },
+                )
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                _messages.tryEmit("Löschen fehlgeschlagen: ${e.toUserMessage()}")
+                val text = if (e is java.net.SocketTimeoutException) {
+                    "Die FritzBox hat beim Löschen von „${entry.name}“ nicht mehr geantwortet. Das liegt meist an " +
+                        "der Festplatte selbst. Schließ sie an einen Windows-PC an und lass sie prüfen (Rechtsklick auf " +
+                        "das Laufwerk → Eigenschaften → Tools → Fehlerüberprüfung)."
+                } else {
+                    "Löschen fehlgeschlagen: ${e.toUserMessage()}"
+                }
+                _messages.tryEmit(text)
             } finally {
+                deleting = null
                 refresh()
             }
         }

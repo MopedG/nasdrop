@@ -100,11 +100,12 @@ jobs:
           pip install pyftpdlib pyopenssl
           openssl req -x509 -newkey rsa:2048 -nodes -keyout "$RUNNER_TEMP/test.pem" -out "$RUNNER_TEMP/test.pem" -days 2 -subj "/CN=test"
           mkdir -p "$RUNNER_TEMP/ftproot"
-          python testserver/ftps_server.py "$RUNNER_TEMP/ftproot" "$RUNNER_TEMP/test.pem" 2121 &
+          NASDROP_TEST_HANG=1 python testserver/ftps_server.py "$RUNNER_TEMP/ftproot" "$RUNNER_TEMP/test.pem" 2121 &
           sleep 2
       - name: Test
         env:
           NASDROP_TEST_PORT: "2121"
+          NASDROP_TEST_HANG: "1"
           NASDROP_TEST_ROOT: ${{ runner.temp }}/ftproot
         run: ./gradlew :shared:desktopTest --console=plain
 

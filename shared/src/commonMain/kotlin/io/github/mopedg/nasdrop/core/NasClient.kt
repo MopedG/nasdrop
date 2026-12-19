@@ -4,20 +4,24 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.apache.commons.net.ftp.FTPConnectionClosedException
+import java.io.EOFException
 import java.io.IOException
+import java.net.SocketException
 
 /**
- * Keeps one connection open for browsing and quick operations (list, mkdir, delete).
+ * Keeps one connection open for browsing and quick operations (list, mkdir, rename).
  * Reconnects transparently if the FritzBox closed the idle connection.
+ *
+ * Slow operations (deleting folders) must not run here: everything queues behind the open command.
+ * Use [FtpsSession.open] for those, see AppState.delete.
  */
-class NasClient(val connection: NasConnection) {
+class NasClient(val connection: NasConnection, private val replyTimeoutMs: Int = FtpsSession.REPLY_TIMEOUT_MS) {
     private val mutex = Mutex()
     private var session: FtpsSession? = null
 
     suspend fun list(path: String) = run { it.list(path) }
     suspend fun makeDirectory(path: String) = run { it.makeDirectory(path) }
-    suspend fun delete(path: String, isDirectory: Boolean) = run { it.delete(path, isDirectory) }
-    suspend fun deleteRecursively(path: String) = run { it.deleteRecursively(path) }
     suspend fun rename(from: String, to: String) = run { it.rename(from, to) }
 
     suspend fun close() = withContext(Dispatchers.IO) {
@@ -36,9 +40,12 @@ class NasClient(val connection: NasConnection) {
                     if (!e.isConnectionProblem()) throw e
                     existing.close()
                     session = null
+                    // Only a connection the FritzBox closed while idle is worth a second try. If it
+                    // stopped answering (timeout), trying again would just make the user wait twice.
+                    if (!e.isStaleConnection()) throw e
                 }
             }
-            val fresh = FtpsSession.open(connection)
+            val fresh = FtpsSession.open(connection, replyTimeoutMs = replyTimeoutMs)
             session = fresh
             try {
                 block(fresh)
@@ -55,4 +62,7 @@ class NasClient(val connection: NasConnection) {
     private fun IOException.isConnectionProblem() =
         this !is RemoteException && this !is LoginFailedException && this !is UntrustedCertificateException &&
             this !is DeleteFailedException
+
+    private fun IOException.isStaleConnection() =
+        this is FTPConnectionClosedException || this is SocketException || this is EOFException
 }
