@@ -78,6 +78,11 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
     var pendingShare by mutableStateOf<List<LocalSource>>(emptyList())
         private set
 
+    /** Paths of the entries picked for a joint action (move, delete, download).
+     * Declared before `init`, which already clears it. */
+    var selection by mutableStateOf<Set<String>>(emptySet())
+        private set
+
     /** Desktop: something is being dragged over the window. */
     var dragHover by mutableStateOf(false)
 
@@ -193,6 +198,7 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
     private fun connectActive() {
         val connection = activeConnection ?: return
         closeClient()
+        clearSelection()
         client = NasClient(connection)
         openDir(connection.scope.startPath(store.state.value.lastPaths[connection.id]))
     }
@@ -234,7 +240,10 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
         val folders = folderScope
         val path = if (folders.contains(requested)) FolderScope.normalize(requested) else folders.home
         loadJob?.cancel()
-        if (path != currentPath) entries = emptyList()
+        if (path != currentPath) {
+            entries = emptyList()
+            clearSelection()
+        }
         currentPath = path
         browseError = null
         store.update { it.copy(lastPaths = it.lastPaths + (c.connection.id to path)) }
@@ -247,7 +256,12 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
         loadJob = scope.launch {
             try {
                 val list = c.list(path)
-                if (currentPath == path) entries = list
+                if (currentPath == path) {
+                    entries = list
+                    // Items that are gone (deleted, moved away) can't stay selected.
+                    val paths = list.map { it.path }.toSet()
+                    if (selection.any { it !in paths }) selection = selection.filter { it in paths }.toSet()
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: UntrustedCertificateException) {
@@ -273,6 +287,10 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
         }
         if (s is Screen.Folders || s is Screen.Settings) {
             screen = Screen.Browser
+            return true
+        }
+        if (selection.isNotEmpty()) {
+            clearSelection()
             return true
         }
         val parent = folderScope.parent(currentPath) ?: return false
@@ -323,13 +341,34 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
         }
     }
 
-    /** Queues the delete; it runs in the background next to uploads, see [TransferManager]. */
-    fun delete(entry: RemoteEntry) {
-        if (isProtected(entry)) return
+    /** Queues the deletes; they run in the background next to uploads, see [TransferManager]. */
+    fun delete(items: List<RemoteEntry>) {
         val connection = activeConnection ?: return
-        if (!transfers.enqueueDelete(connection.id, entry)) {
-            _messages.tryEmit("„${entry.name}“ wird schon gelöscht.")
+        val list = items.filterNot(::isProtected)
+        clearSelection()
+        val already = list.filterNot { transfers.enqueueDelete(connection.id, it) }
+        if (already.size == 1 && list.size == 1) {
+            _messages.tryEmit("„${already[0].name}“ wird schon gelöscht.")
+        } else if (already.isNotEmpty()) {
+            _messages.tryEmit("${already.size} davon werden schon gelöscht.")
         }
+    }
+
+    // ---------- Selection ----------
+
+    val selectedEntries: List<RemoteEntry> get() = entries.filter { it.path in selection }
+
+    fun toggleSelection(entry: RemoteEntry) {
+        if (isProtected(entry)) return
+        selection = if (entry.path in selection) selection - entry.path else selection + entry.path
+    }
+
+    fun selectAll(exclude: (RemoteEntry) -> Boolean = { false }) {
+        selection = entries.filterNot { isProtected(it) || exclude(it) }.map { it.path }.toSet()
+    }
+
+    fun clearSelection() {
+        selection = emptySet()
     }
 
     /** Folders shown when choosing where to move something: the visible folders and their subfolders. */
@@ -341,27 +380,52 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
     }
 
     /**
-     * Moves a file or folder into [targetDir] on the same drive. The FritzBox only changes where it is
-     * listed, so even big folders move instantly.
+     * Moves files and folders (all from the open folder) into [targetDir] on the same drive. The
+     * FritzBox only changes where they are listed, so even big folders move instantly.
      */
-    fun move(entry: RemoteEntry, targetDir: String) {
-        if (isProtected(entry)) return
+    fun move(items: List<RemoteEntry>, targetDir: String) {
+        val list = items.filterNot(::isProtected)
+        if (list.isEmpty()) return
         val c = client ?: return
         val target = FolderScope.normalize(targetDir)
-        val from = RemotePath.parent(entry.path) ?: "/"
-        if (target == from) return
-        if (entry.isDirectory && (target == entry.path || target.startsWith(entry.path.trimEnd('/') + "/"))) {
+        val targetName = RemotePath.name(target).ifEmpty { "/" }
+        if (list.all { (RemotePath.parent(it.path) ?: "/") == target }) return
+        if (list.any { it.isDirectory && (target == it.path || target.startsWith(it.path.trimEnd('/') + "/")) }) {
             _messages.tryEmit("Ein Ordner kann nicht in sich selbst verschoben werden.")
             return
         }
+        clearSelection()
         scope.launch {
             try {
-                if (c.list(target).any { it.name.equals(entry.name, ignoreCase = true) }) {
-                    _messages.tryEmit("In „${RemotePath.name(target)}“ gibt es schon etwas mit dem Namen „${entry.name}“.")
-                    return@launch
+                val taken = c.list(target).map { it.name.lowercase() }.toSet()
+                val (clashes, toMove) = list.partition { it.name.lowercase() in taken }
+                var moved = 0
+                var failure: Exception? = null
+                for (entry in toMove) {
+                    try {
+                        c.rename(entry.path, RemotePath.join(target, entry.name))
+                        moved++
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        failure = e
+                        break
+                    }
                 }
-                c.rename(entry.path, RemotePath.join(target, entry.name))
-                _messages.tryEmit("„${entry.name}“ nach „${RemotePath.name(target).ifEmpty { "/" }}“ verschoben")
+                val text = buildList {
+                    when {
+                        moved == 1 && list.size == 1 -> add("„${list[0].name}“ nach „$targetName“ verschoben.")
+                        moved > 0 -> add("$moved ${if (moved == 1) "Element" else "Elemente"} nach „$targetName“ verschoben.")
+                    }
+                    when {
+                        clashes.size == 1 && list.size == 1 ->
+                            add("In „$targetName“ gibt es schon etwas mit dem Namen „${clashes[0].name}“.")
+                        clashes.isNotEmpty() ->
+                            add("${clashes.size} übersprungen, weil es den Namen in „$targetName“ schon gibt: " +
+                                clashes.joinToString(", ") { it.name } + ".")
+                    }
+                    failure?.let { add("Verschieben fehlgeschlagen: ${it.toUserMessage()}") }
+                }.joinToString(" ")
+                if (text.isNotEmpty()) _messages.tryEmit(text)
                 refresh()
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -409,6 +473,14 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
     fun download(entry: RemoteEntry) {
         val connection = activeConnection ?: return
         transfers.enqueueDownload(connection.id, entry)
+    }
+
+    /** Downloads the selected files (folders are skipped). */
+    fun download(items: List<RemoteEntry>) {
+        val files = items.filterNot { it.isDirectory }
+        files.forEach(::download)
+        clearSelection()
+        if (files.size > 1) _messages.tryEmit("${files.size} Dateien werden heruntergeladen")
     }
 
     fun receiveShare(sources: List<LocalSource>) {

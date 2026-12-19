@@ -42,9 +42,10 @@ import io.github.mopedg.nasdrop.core.RemotePath
 import io.github.mopedg.nasdrop.core.toUserMessage
 import kotlinx.coroutines.CancellationException
 
-/** Pick the folder [entry] should be moved to, by browsing the visible folders. */
+/** Pick the folder [items] (all from one folder) should be moved to, by browsing the visible folders. */
 @Composable
-fun MoveDialog(state: AppState, entry: RemoteEntry, start: String, onMove: (String) -> Unit, onDismiss: () -> Unit) {
+fun MoveDialog(state: AppState, items: List<RemoteEntry>, start: String, onMove: (String) -> Unit, onDismiss: () -> Unit) {
+    val entry = items.first()
     val folders = state.folderScope
     var path by remember { mutableStateOf(start) }
     var list by remember { mutableStateOf<List<RemoteEntry>?>(null) }
@@ -61,13 +62,19 @@ fun MoveDialog(state: AppState, entry: RemoteEntry, start: String, onMove: (Stri
         }
     }
     val from = RemotePath.parent(entry.path) ?: "/"
-    val inside = entry.isDirectory && (path == entry.path || path.startsWith(entry.path.trimEnd('/') + "/"))
+    val inside = items.any { it.isDirectory && (path == it.path || path.startsWith(it.path.trimEnd('/') + "/")) }
     val canMoveHere = !folders.isVirtualRoot(path) && path != from && !inside
     val title = folders.crumbs(path).lastOrNull()?.first ?: "Übersicht"
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("„${entry.name}“ verschieben", maxLines = 2, overflow = TextOverflow.Ellipsis) },
+        title = {
+            Text(
+                if (items.size == 1) "„${entry.name}“ verschieben" else "${items.size} Elemente verschieben",
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        },
         text = {
             Column {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -79,19 +86,19 @@ fun MoveDialog(state: AppState, entry: RemoteEntry, start: String, onMove: (Stri
                 }
                 HorizontalDivider()
                 Box(Modifier.fillMaxWidth().heightIn(min = 120.dp, max = 360.dp)) {
-                    val items = list
+                    val folderList = list
                     when {
                         error != null -> Text(error ?: "", Modifier.padding(12.dp), color = MaterialTheme.colorScheme.error)
-                        items == null -> CircularProgressIndicator(Modifier.align(Alignment.Center).size(28.dp))
-                        items.isEmpty() -> Text(
+                        folderList == null -> CircularProgressIndicator(Modifier.align(Alignment.Center).size(28.dp))
+                        folderList.isEmpty() -> Text(
                             "Keine Unterordner",
                             Modifier.padding(12.dp),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         else -> LazyColumn {
-                            items(items, key = { it.path }) { folder ->
-                                // The folder being moved can't be a target (nor anything inside it).
-                                val blocked = folder.path == entry.path
+                            items(folderList, key = { it.path }) { folder ->
+                                // A folder being moved can't be a target (nor anything inside it).
+                                val blocked = items.any { it.path == folder.path }
                                 Row(
                                     Modifier
                                         .fillMaxWidth()
@@ -113,7 +120,7 @@ fun MoveDialog(state: AppState, entry: RemoteEntry, start: String, onMove: (Stri
                 Text(
                     when {
                         folders.isVirtualRoot(path) -> "Öffne den Zielordner."
-                        path == from -> "„${entry.name}“ liegt schon hier."
+                        path == from -> if (items.size == 1) "„${entry.name}“ liegt schon hier." else "Die liegen schon hier."
                         inside -> "Ein Ordner kann nicht in sich selbst verschoben werden."
                         else -> "Ziel: $path"
                     },

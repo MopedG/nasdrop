@@ -63,6 +63,8 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.SelectAll
 import io.github.mopedg.nasdrop.core.TransferKind
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -92,18 +94,30 @@ fun BrowserScreen(
     val active = state.activeConnection
     var showNewFolder by remember { mutableStateOf(false) }
     var confirmRemove by remember { mutableStateOf(false) }
-    var toDelete by remember { mutableStateOf<RemoteEntry?>(null) }
+    var toDelete by remember { mutableStateOf<List<RemoteEntry>?>(null) }
     var toRename by remember { mutableStateOf<RemoteEntry?>(null) }
-    var toMove by remember { mutableStateOf<RemoteEntry?>(null) }
+    var toMove by remember { mutableStateOf<List<RemoteEntry>?>(null) }
     val modern = isModern
     val jobs by state.transfers.items.collectAsState()
     val deletingPaths = jobs
         .filter { it.kind == TransferKind.DELETE && it.status.isActive && it.connectionId == active?.id }
         .map { it.remotePath }
+    val isBeingDeleted: (RemoteEntry) -> Boolean = { e -> deletingPaths.any { e.path == it || e.path.startsWith("$it/") } }
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            val selected = state.selectedEntries
+            if (selected.isNotEmpty()) {
+                SelectionBar(
+                    selected = selected,
+                    onClose = state::clearSelection,
+                    onSelectAll = { state.selectAll(exclude = isBeingDeleted) },
+                    onDownload = { state.download(selected) },
+                    onMove = { toMove = selected },
+                    onDelete = { toDelete = selected },
+                    onRename = { toRename = selected.single(); state.clearSelection() },
+                )
+            } else TopAppBar(
                 colors = if (modern) {
                     TopAppBarDefaults.topAppBarColors(
                         containerColor = MaterialTheme.colorScheme.background,
@@ -178,7 +192,7 @@ fun BrowserScreen(
         snackbarHost = { SnackbarHost(snackbar) },
         floatingActionButton = {
             // Phone: a small upload button instead of the big upload area (most uploads come via "Teilen").
-            if (onPickMedia != null && state.canWriteHere && state.pendingShare.isEmpty()) {
+            if (onPickMedia != null && state.canWriteHere && state.pendingShare.isEmpty() && state.selection.isEmpty()) {
                 UploadButton(onPickMedia = onPickMedia, onPickFiles = onPickFiles)
             }
         },
@@ -260,10 +274,12 @@ fun BrowserScreen(
                             onOpen = { if (it.isDirectory) state.openDir(it.path) else state.open(it) },
                             onDownload = state::download,
                             onRename = { toRename = it },
-                            onMove = { toMove = it },
-                            onDelete = { toDelete = it },
+                            onMove = { toMove = listOf(it) },
+                            onDelete = { toDelete = listOf(it) },
                             canEdit = { !state.isProtected(it) },
-                            isBeingDeleted = { e -> deletingPaths.any { e.path == it || e.path.startsWith("$it/") } },
+                            isBeingDeleted = isBeingDeleted,
+                            selection = state.selection,
+                            onToggleSelect = state::toggleSelection,
                         )
                         if (stored.gridView) {
                             FileGrid(state, state.entries, actions)
@@ -299,31 +315,45 @@ fun BrowserScreen(
             onDismiss = { toRename = null },
         )
     }
-    toMove?.let { entry ->
+    toMove?.let { items ->
         MoveDialog(
             state = state,
-            entry = entry,
+            items = items,
             start = state.currentPath,
-            onMove = { target -> toMove = null; state.move(entry, target) },
+            onMove = { target -> toMove = null; state.move(items, target) },
             onDismiss = { toMove = null },
         )
     }
-    toDelete?.let { entry ->
+    toDelete?.let { items ->
+        val entry = items.first()
+        val folders = items.count { it.isDirectory }
         AlertDialog(
             onDismissRequest = { toDelete = null },
-            title = { Text(if (entry.isDirectory) "Ordner löschen?" else "Löschen?") },
+            title = {
+                Text(
+                    when {
+                        items.size > 1 -> "${items.size} Elemente löschen?"
+                        entry.isDirectory -> "Ordner löschen?"
+                        else -> "Löschen?"
+                    },
+                )
+            },
             text = {
                 Text(
-                    if (entry.isDirectory) {
-                        "Der Ordner „${entry.name}“ wird mit allen Dateien und Unterordnern darin von der Festplatte " +
-                            "gelöscht. Das kann nicht rückgängig gemacht werden."
-                    } else {
-                        "„${entry.name}“ wird von der Festplatte gelöscht. Das kann nicht rückgängig gemacht werden."
+                    when {
+                        items.size > 1 ->
+                            items.joinToString(", ", limit = 5, truncated = "…") { "„${it.name}“" } +
+                                (if (folders > 0) " werden mit allem, was in den Ordnern liegt," else " werden") +
+                                " von der Festplatte gelöscht. Das kann nicht rückgängig gemacht werden."
+                        entry.isDirectory ->
+                            "Der Ordner „${entry.name}“ wird mit allen Dateien und Unterordnern darin von der Festplatte " +
+                                "gelöscht. Das kann nicht rückgängig gemacht werden."
+                        else -> "„${entry.name}“ wird von der Festplatte gelöscht. Das kann nicht rückgängig gemacht werden."
                     },
                 )
             },
             confirmButton = {
-                Button(onClick = { toDelete = null; state.delete(entry) }) { Text("Löschen") }
+                Button(onClick = { toDelete = null; state.delete(items) }) { Text("Löschen") }
             },
             dismissButton = { TextButton(onClick = { toDelete = null }) { Text("Abbrechen") } },
         )
@@ -483,5 +513,57 @@ private fun TextInputDialog(
             Button(onClick = { onConfirm(text) }, enabled = text.isNotBlank()) { Text(confirm) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Abbrechen") } },
+    )
+}
+
+/** Replaces the top bar while items are selected: what can be done with all of them. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SelectionBar(
+    selected: List<RemoteEntry>,
+    onClose: () -> Unit,
+    onSelectAll: () -> Unit,
+    onDownload: () -> Unit,
+    onMove: () -> Unit,
+    onDelete: () -> Unit,
+    onRename: () -> Unit,
+) {
+    val modern = isModern
+    TopAppBar(
+        colors = TopAppBarDefaults.topAppBarColors(
+            containerColor = if (modern) MaterialTheme.colorScheme.background else MaterialTheme.colorScheme.secondaryContainer,
+            actionIconContentColor = if (modern) MaterialTheme.colorScheme.primary else LocalContentColor.current,
+        ),
+        navigationIcon = {
+            IconButton(onClick = onClose) { Icon(Icons.Filled.Close, contentDescription = "Auswahl beenden") }
+        },
+        title = { Text("${selected.size} ausgewählt") },
+        actions = {
+            if (selected.any { !it.isDirectory }) {
+                IconButton(onClick = onDownload) { Icon(Icons.Filled.Download, contentDescription = "Herunterladen") }
+            }
+            IconButton(onClick = onMove) {
+                Icon(Icons.AutoMirrored.Filled.DriveFileMove, contentDescription = "Verschieben")
+            }
+            IconButton(onClick = onDelete) { Icon(Icons.Filled.Delete, contentDescription = "Löschen") }
+            var menu by remember { mutableStateOf(false) }
+            Box {
+                IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, contentDescription = "Mehr") }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(
+                        text = { Text("Alle auswählen") },
+                        leadingIcon = { Icon(Icons.Filled.SelectAll, null) },
+                        onClick = { menu = false; onSelectAll() },
+                    )
+                    if (selected.size == 1) {
+                        DropdownMenuItem(
+                            text = { Text("Umbenennen") },
+                            leadingIcon = { Icon(Icons.Filled.Edit, null) },
+                            onClick = { menu = false; onRename() },
+                        )
+                    }
+                }
+            }
+        },
     )
 }

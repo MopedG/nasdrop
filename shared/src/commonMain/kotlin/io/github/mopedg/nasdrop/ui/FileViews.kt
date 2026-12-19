@@ -29,6 +29,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material3.FloatingActionButtonDefaults
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Checklist
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.offset
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -76,9 +81,57 @@ class EntryActions(
     val canEdit: (RemoteEntry) -> Boolean,
     /** Queued or running delete: shown dimmed and can't be used any more. */
     val isBeingDeleted: (RemoteEntry) -> Boolean = { false },
+    /** Paths of the selected entries; while not empty, tapping selects instead of opening. */
+    val selection: Set<String> = emptySet(),
+    val onToggleSelect: (RemoteEntry) -> Unit = {},
 ) {
+    val selecting: Boolean get() = selection.isNotEmpty()
+
+    fun isSelected(entry: RemoteEntry) = entry.path in selection
+
+    fun canSelect(entry: RemoteEntry) = canEdit(entry) && !isBeingDeleted(entry)
+
     /** A picked folder on the start screen has nothing to offer (no rename/delete, no download). */
-    fun hasMenu(entry: RemoteEntry) = (!entry.isDirectory || canEdit(entry)) && !isBeingDeleted(entry)
+    fun hasMenu(entry: RemoteEntry) = (!entry.isDirectory || canEdit(entry)) && !isBeingDeleted(entry) && !selecting
+
+    fun click(entry: RemoteEntry) {
+        if (selecting) {
+            if (canSelect(entry)) onToggleSelect(entry)
+        } else {
+            onOpen(entry)
+        }
+    }
+
+    /** Long-press starts (or extends) a selection of several items. */
+    fun longClick(entry: RemoteEntry) {
+        if (canSelect(entry)) onToggleSelect(entry)
+    }
+}
+
+/** Round tick shown on previews while selecting. */
+@Composable
+fun SelectionMark(selected: Boolean, modifier: Modifier = Modifier) {
+    val colors = MaterialTheme.colorScheme
+    Box(
+        modifier
+            .size(24.dp)
+            .clip(CircleShape)
+            .background(if (selected) colors.primary else Color.White.copy(alpha = 0.85f))
+            .border(1.5.dp, if (selected) colors.primary else colors.outline, CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (selected) Icon(Icons.Filled.Check, contentDescription = "Ausgewählt", tint = colors.onPrimary, modifier = Modifier.size(16.dp))
+    }
+}
+
+@Composable
+private fun PreviewWithMark(state: AppState, entry: RemoteEntry, actions: EntryActions, size: Dp, iconSize: Dp) {
+    Box {
+        EntryPreview(state, entry, size = size, iconSize = iconSize)
+        if (actions.selecting && actions.canSelect(entry)) {
+            SelectionMark(actions.isSelected(entry), Modifier.align(Alignment.BottomEnd).offset(x = 4.dp, y = 4.dp))
+        }
+    }
 }
 
 /** Room at the bottom so the upload button does not cover the last row. */
@@ -105,8 +158,20 @@ fun FileList(state: AppState, entries: List<RemoteEntry>, actions: EntryActions)
             var menu by remember { mutableStateOf(false) }
             val deleting = actions.isBeingDeleted(entry)
             ListItem(
-                modifier = Modifier.alpha(if (deleting) 0.4f else 1f).clickable(enabled = !deleting) { actions.onOpen(entry) },
-                leadingContent = { EntryPreview(state, entry, size = 48.dp, iconSize = 24.dp) },
+                modifier = Modifier
+                    .alpha(if (deleting) 0.4f else 1f)
+                    .combinedClickable(
+                        enabled = !deleting,
+                        onClick = { actions.click(entry) },
+                        onLongClick = { actions.longClick(entry) },
+                        onLongClickLabel = "Auswählen",
+                    ),
+                colors = if (actions.isSelected(entry)) {
+                    ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
+                } else {
+                    ListItemDefaults.colors()
+                },
+                leadingContent = { PreviewWithMark(state, entry, actions, size = 48.dp, iconSize = 24.dp) },
                 headlineContent = { Text(entry.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
                 supportingContent = {
                     val details = details(entry, deleting)
@@ -146,17 +211,23 @@ private fun ModernFileList(state: AppState, entries: List<RemoteEntry>, actions:
                 bottomStart = if (last) radius else 0.dp,
                 bottomEnd = if (last) radius else 0.dp,
             )
-            Column(Modifier.clip(shape).background(colors.surfaceContainerHighest)) {
+            val selected = actions.isSelected(entry)
+            Column(Modifier.clip(shape).background(if (selected) colors.primaryContainer else colors.surfaceContainerHighest)) {
                 Row(
                     Modifier
                         .fillMaxWidth()
                         .heightIn(min = 60.dp)
-                        .clickable(enabled = !deleting) { actions.onOpen(entry) }
+                        .combinedClickable(
+                            enabled = !deleting,
+                            onClick = { actions.click(entry) },
+                            onLongClick = { actions.longClick(entry) },
+                            onLongClickLabel = "Auswählen",
+                        )
                         .alpha(if (deleting) 0.4f else 1f)
                         .padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    EntryPreview(state, entry, size = 40.dp, iconSize = if (entry.isDirectory) 34.dp else 22.dp)
+                    PreviewWithMark(state, entry, actions, size = 40.dp, iconSize = if (entry.isDirectory) 34.dp else 22.dp)
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
                         Text(
@@ -184,7 +255,7 @@ private fun ModernFileList(state: AppState, entries: List<RemoteEntry>, actions:
                     } else if (entry.isDirectory) {
                         Spacer(Modifier.width(12.dp))
                     }
-                    if (entry.isDirectory) {
+                    if (entry.isDirectory && !actions.selecting) {
                         Icon(
                             Icons.Filled.ChevronRight,
                             contentDescription = null,
@@ -201,7 +272,7 @@ private fun ModernFileList(state: AppState, entries: List<RemoteEntry>, actions:
     }
 }
 
-/** Tiles with previews; long-press for the actions menu. */
+/** Tiles with previews; long-press selects (the actions are then in the top bar). */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun FileGrid(state: AppState, entries: List<RemoteEntry>, actions: EntryActions) {
@@ -214,18 +285,19 @@ fun FileGrid(state: AppState, entries: List<RemoteEntry>, actions: EntryActions)
         verticalArrangement = Arrangement.spacedBy(if (modern) 12.dp else 6.dp),
     ) {
         items(entries, key = { it.path }) { entry ->
-            var menu by remember { mutableStateOf(false) }
             val deleting = actions.isBeingDeleted(entry)
+            val selected = actions.isSelected(entry)
             Box {
                 Column(
                     Modifier
                         .clip(RoundedCornerShape(12.dp))
+                        .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
                         .alpha(if (deleting) 0.4f else 1f)
                         .combinedClickable(
                             enabled = !deleting,
-                            onClick = { actions.onOpen(entry) },
-                            onLongClick = { if (actions.hasMenu(entry)) menu = true },
-                            onLongClickLabel = "Aktionen",
+                            onClick = { actions.click(entry) },
+                            onLongClick = { actions.longClick(entry) },
+                            onLongClickLabel = "Auswählen",
                         )
                         .padding(4.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -254,7 +326,9 @@ fun FileGrid(state: AppState, entries: List<RemoteEntry>, actions: EntryActions)
                         )
                     }
                 }
-                EntryMenu(menu, { menu = false }, entry, actions)
+                if (actions.selecting && actions.canSelect(entry)) {
+                    SelectionMark(selected, Modifier.align(Alignment.TopEnd).padding(10.dp))
+                }
             }
         }
     }
@@ -280,6 +354,11 @@ private fun EntryMenu(expanded: Boolean, onDismiss: () -> Unit, entry: RemoteEnt
                 text = { Text("Umbenennen") },
                 leadingIcon = { Icon(Icons.Filled.Edit, null) },
                 onClick = { onDismiss(); actions.onRename(entry) },
+            )
+            DropdownMenuItem(
+                text = { Text("Mehrere auswählen") },
+                leadingIcon = { Icon(Icons.Filled.Checklist, null) },
+                onClick = { onDismiss(); actions.longClick(entry) },
             )
             DropdownMenuItem(
                 text = { Text("Verschieben …") },

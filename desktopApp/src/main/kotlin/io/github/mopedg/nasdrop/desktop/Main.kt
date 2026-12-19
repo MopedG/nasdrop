@@ -1,5 +1,9 @@
 package io.github.mopedg.nasdrop.desktop
 
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.type
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.unit.dp
@@ -25,6 +29,15 @@ fun main() = application {
         onCloseRequest = ::exitApplication,
         title = "NasDrop",
         state = rememberWindowState(width = 980.dp, height = 760.dp),
+        // Escape ends a selection (the phone uses its back button for that).
+        onPreviewKeyEvent = { e ->
+            if (e.type == KeyEventType.KeyDown && e.key == Key.Escape && state.selection.isNotEmpty()) {
+                state.clearSelection()
+                true
+            } else {
+                false
+            }
+        },
     ) {
         DisposableEffect(window) {
             window.contentPane.dropTarget = FileDropTarget(state)
