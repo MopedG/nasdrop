@@ -80,6 +80,9 @@ class TransferManager(
     /** Called (on a background thread) after an upload into [dir] finished or something in [dir] was deleted. */
     var onRemoteChanged: ((connectionId: String, dir: String) -> Unit)? = null
 
+    /** Called (on a background thread) after [path] was deleted. */
+    var onDeleted: ((connectionId: String, path: String) -> Unit)? = null
+
     private sealed interface Spec {
         class Upload(val source: LocalSource, val dir: String) : Spec {
             @Volatile
@@ -427,6 +430,7 @@ class TransferManager(
                 "„${t.name}“ gelöscht"
             },
         )
+        onDeleted?.invoke(t.connectionId, spec.remotePath)
         onRemoteChanged?.invoke(t.connectionId, RemotePath.parent(spec.remotePath) ?: "/")
     }
 

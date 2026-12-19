@@ -128,8 +128,12 @@ fun MoveDialog(state: AppState, items: List<RemoteEntry>, start: String, onMove:
                         isTop -> "Öffne die Festplatte oder einen Ordner darin."
                         path == from -> if (items.size == 1) "„${entry.name}“ liegt schon hier." else "Die liegen schon hier."
                         inside -> "Ein Ordner kann nicht in sich selbst verschoben werden."
-                        outsideVisible -> "Ziel: $path\nDieser Ordner gehört nicht zu deinen sichtbaren Ordnern – " +
-                            "danach siehst du es in der App nicht mehr (änderbar unter ⋮ → Sichtbare Ordner auswählen)."
+                        outsideVisible && items.all { it.isDirectory } ->
+                            "Ziel: $path\nLiegt außerhalb deiner sichtbaren Ordner – " +
+                                (if (items.size == 1) "der verschobene Ordner wird" else "die verschobenen Ordner werden") +
+                                " automatisch sichtbar gemacht."
+                        outsideVisible -> "Ziel: $path\nLiegt außerhalb deiner sichtbaren Ordner – verschobene Ordner werden " +
+                            "automatisch sichtbar gemacht, Dateien zeigt die App dort aber nicht an."
                         else -> "Ziel: $path"
                     },
                     style = MaterialTheme.typography.bodySmall,

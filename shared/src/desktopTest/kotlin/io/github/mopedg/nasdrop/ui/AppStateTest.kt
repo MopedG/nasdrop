@@ -55,16 +55,17 @@ class AppStateTest {
     }
 
     @Test
-    fun pickedFoldersCantBeSelectedAndBackEndsSelection() {
+    fun pickedFoldersCanBeSelectedAndBackEndsSelection() {
         val state = AppState(services(saved), scope)
-        // Start screen lists the picked folders; they are protected.
+        // The start screen lists the picked folders; they can be renamed, moved and deleted too.
         val picked = RemoteEntry("Bilder", "/Platte/Bilder", isDirectory = true, size = -1, modifiedMillis = null)
+        assertTrue(state.isPicked(picked))
         state.toggleSelection(picked)
-        assertTrue(state.selection.isEmpty())
+        assertEquals(setOf(picked.path), state.selection)
 
         val file = RemoteEntry("a.jpg", "/Platte/Bilder/a.jpg", isDirectory = false, size = 1, modifiedMillis = null)
         state.toggleSelection(file)
-        assertEquals(setOf(file.path), state.selection)
+        assertEquals(setOf(picked.path, file.path), state.selection)
         assertTrue(state.navigateBack())
         assertTrue(state.selection.isEmpty())
     }

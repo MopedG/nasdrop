@@ -81,6 +81,7 @@ class EntryActions(
     val onDelete: (RemoteEntry) -> Unit,
     val onLoadPreviews: (RemoteEntry) -> Unit = {},
     val canEdit: (RemoteEntry) -> Boolean,
+    val canDelete: (RemoteEntry) -> Boolean = { true },
     /** Queued or running delete: shown dimmed and can't be used any more. */
     val isBeingDeleted: (RemoteEntry) -> Boolean = { false },
     /** Paths of the selected entries; while not empty, tapping selects instead of opening. */
@@ -374,7 +375,7 @@ private fun EntryMenu(expanded: Boolean, onDismiss: () -> Unit, entry: RemoteEnt
                 leadingIcon = { Icon(Icons.AutoMirrored.Filled.DriveFileMove, null) },
                 onClick = { onDismiss(); actions.onMove(entry) },
             )
-            DropdownMenuItem(
+            if (actions.canDelete(entry)) DropdownMenuItem(
                 text = { Text("Löschen") },
                 leadingIcon = { Icon(Icons.Filled.Delete, null) },
                 onClick = { onDismiss(); actions.onDelete(entry) },

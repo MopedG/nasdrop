@@ -160,6 +160,13 @@ fun BrowserScreen(
                             Icon(Icons.Filled.MoreVert, contentDescription = "Mehr")
                         }
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                            state.currentFolderEntry?.let { current ->
+                                DropdownMenuItem(
+                                    text = { Text("Diesen Ordner umbenennen") },
+                                    leadingIcon = { Icon(Icons.Filled.Edit, null) },
+                                    onClick = { menu = false; toRename = current },
+                                )
+                            }
                             DropdownMenuItem(
                                 text = { Text("Vorschauen für diesen Ordner laden") },
                                 leadingIcon = { Icon(Icons.Filled.Image, null) },
@@ -284,7 +291,7 @@ fun BrowserScreen(
                             onMove = { toMove = listOf(it) },
                             onDelete = { toDelete = listOf(it) },
                             onLoadPreviews = { state.loadPreviews(listOf(it)) },
-                            canEdit = { !state.isProtected(it) },
+                            canEdit = { true },
                             isBeingDeleted = isBeingDeleted,
                             selection = state.selection,
                             onToggleSelect = state::toggleSelection,
@@ -357,6 +364,10 @@ fun BrowserScreen(
                             "Der Ordner „${entry.name}“ wird mit allen Dateien und Unterordnern darin von der Festplatte " +
                                 "gelöscht. Das kann nicht rückgängig gemacht werden."
                         else -> "„${entry.name}“ wird von der Festplatte gelöscht. Das kann nicht rückgängig gemacht werden."
+                    } + if (items.any(state::isPicked)) {
+                        " Sichtbare Ordner verschwinden danach auch aus deiner Startseite."
+                    } else {
+                        ""
                     },
                 )
             },

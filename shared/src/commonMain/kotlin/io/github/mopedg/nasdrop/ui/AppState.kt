@@ -97,9 +97,26 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
     val canWriteHere: Boolean get() = !folderScope.isVirtualRoot(currentPath)
 
     /** Picked folders themselves can't be renamed or deleted from inside the app. */
-    fun isProtected(entry: RemoteEntry) = entry.path in folderScope.folders
+    /** One of the folders picked under "Sichtbare Ordner". */
+    fun isPicked(entry: RemoteEntry) = entry.path in folderScope.folders
 
     init {
+        transfers.onDeleted = { connectionId, path ->
+            scope.launch {
+                // A deleted picked folder leaves the list of visible folders.
+                val connection = store.find(connectionId) ?: return@launch
+                val remaining = connection.visibleFolders.filterNot { it == path || it.startsWith("$path/") }
+                if (remaining.size != connection.visibleFolders.size) {
+                    store.update { s ->
+                        s.copy(connections = s.connections.map { if (it.id == connectionId) it.copy(visibleFolders = remaining) else it })
+                    }
+                    if (connectionId == activeConnection?.id) {
+                        val scopeNow = folderScope
+                        openDir(if (scopeNow.contains(currentPath)) currentPath else scopeNow.home)
+                    }
+                }
+            }
+        }
         transfers.onRemoteChanged = { connectionId, dir ->
             scope.launch {
                 if (connectionId != activeConnection?.id || screen != Screen.Browser) return@launch
@@ -325,6 +342,44 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
         openDir(if (scopeNow.contains(currentPath)) currentPath else scopeNow.home)
     }
 
+    /** Keeps the picked folders pointing at a folder that was renamed or moved. */
+    private fun replaceVisiblePath(old: String, new: String) {
+        val id = activeConnection?.id ?: return
+        store.update { s ->
+            s.copy(
+                connections = s.connections.map { c ->
+                    if (c.id != id) return@map c
+                    val updated = c.visibleFolders.map { f ->
+                        when {
+                            f == old -> new
+                            f.startsWith("$old/") -> new + f.removePrefix(old)
+                            else -> f
+                        }
+                    }
+                    if (updated == c.visibleFolders) c else c.copy(visibleFolders = FolderScope(updated).folders)
+                },
+            )
+        }
+    }
+
+    /** [rename] for the open folder; not on the start screen. */
+    val currentFolderEntry: RemoteEntry?
+        get() {
+            if (folderScope.isVirtualRoot(currentPath) || currentPath == "/") return null
+            return RemoteEntry(RemotePath.name(currentPath), currentPath, isDirectory = true, size = -1, modifiedMillis = null)
+        }
+
+    private fun addVisibleFolders(paths: List<String>) {
+        val id = activeConnection?.id ?: return
+        store.update { s ->
+            s.copy(
+                connections = s.connections.map {
+                    if (it.id == id) it.copy(visibleFolders = FolderScope(it.visibleFolders + paths).folders) else it
+                },
+            )
+        }
+    }
+
     fun createFolder(name: String) {
         if (!canWriteHere) return
         val c = client ?: return
@@ -344,7 +399,7 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
     /** Queues the deletes; they run in the background next to uploads, see [TransferManager]. */
     fun delete(items: List<RemoteEntry>) {
         val connection = activeConnection ?: return
-        val list = items.filterNot(::isProtected)
+        val list = items
         clearSelection()
         val already = list.filterNot { transfers.enqueueDelete(connection.id, it) }
         if (already.size == 1 && list.size == 1) {
@@ -404,12 +459,11 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
     val selectedEntries: List<RemoteEntry> get() = entries.filter { it.path in selection }
 
     fun toggleSelection(entry: RemoteEntry) {
-        if (isProtected(entry)) return
         selection = if (entry.path in selection) selection - entry.path else selection + entry.path
     }
 
     fun selectAll(exclude: (RemoteEntry) -> Boolean = { false }) {
-        selection = entries.filterNot { isProtected(it) || exclude(it) }.map { it.path }.toSet()
+        selection = entries.filterNot(exclude).map { it.path }.toSet()
     }
 
     fun clearSelection() {
@@ -421,7 +475,7 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
      * FritzBox only changes where they are listed, so even big folders move instantly.
      */
     fun move(items: List<RemoteEntry>, targetDir: String) {
-        val list = items.filterNot(::isProtected)
+        val list = items
         if (list.isEmpty()) return
         val c = client ?: return
         val target = FolderScope.normalize(targetDir)
@@ -438,10 +492,17 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
                 val (clashes, toMove) = list.partition { it.name.lowercase() in taken }
                 var moved = 0
                 var failure: Exception? = null
+                val movedFolders = ArrayList<String>()
                 for (entry in toMove) {
                     try {
-                        c.rename(entry.path, RemotePath.join(target, entry.name))
+                        val newPath = RemotePath.join(target, entry.name)
+                        val wasPicked = isPicked(entry)
+                        c.rename(entry.path, newPath)
                         moved++
+                        if (entry.isDirectory) {
+                            replaceVisiblePath(entry.path, newPath)
+                            if (!wasPicked) movedFolders += newPath
+                        }
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
                         failure = e
@@ -461,6 +522,16 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
                                 clashes.joinToString(", ") { it.name } + ".")
                     }
                     failure?.let { add("Verschieben fehlgeschlagen: ${it.toUserMessage()}") }
+                    // Moved out of the visible folders: keep folders visible by adding them to the selection.
+                    val scopeNow = folderScope
+                    if (scopeNow.isRestricted && !scopeNow.contains(target)) {
+                        if (movedFolders.isNotEmpty()) {
+                            addVisibleFolders(movedFolders)
+                            add(if (movedFolders.size == 1) "Er ist jetzt einer deiner sichtbaren Ordner." else "Sie sind jetzt sichtbare Ordner.")
+                        }
+                        val files = moved - movedFolders.size
+                        if (files > 0) add("Dateien dort zeigt die App nicht an, weil „$targetName“ nicht zu deinen sichtbaren Ordnern gehört.")
+                    }
                 }.joinToString(" ")
                 if (text.isNotEmpty()) _messages.tryEmit(text)
                 refresh()
@@ -472,14 +543,21 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
     }
 
     fun rename(entry: RemoteEntry, newName: String) {
-        if (isProtected(entry)) return
         val c = client ?: return
         val clean = newName.trim().replace("/", "-")
         if (clean.isEmpty() || clean == entry.name) return
         scope.launch {
             try {
-                c.rename(entry.path, RemotePath.join(RemotePath.parent(entry.path) ?: "/", clean))
-                refresh()
+                val newPath = RemotePath.join(RemotePath.parent(entry.path) ?: "/", clean)
+                c.rename(entry.path, newPath)
+                if (entry.isDirectory) replaceVisiblePath(entry.path, newPath)
+                val open = currentPath
+                if (entry.isDirectory && (open == entry.path || open.startsWith(entry.path + "/"))) {
+                    // Renamed the open folder (or one it is in): stay in it under its new name.
+                    openDir(newPath + open.removePrefix(entry.path))
+                } else {
+                    refresh()
+                }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 _messages.tryEmit("Umbenennen fehlgeschlagen: ${e.toUserMessage()}")
