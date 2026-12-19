@@ -14,7 +14,7 @@ import java.net.SocketException
  * Reconnects transparently if the FritzBox closed the idle connection.
  *
  * Slow operations (deleting folders) must not run here: everything queues behind the open command.
- * Use [FtpsSession.open] for those, see AppState.delete.
+ * Those run in [TransferManager] on their own connection.
  */
 class NasClient(val connection: NasConnection, private val replyTimeoutMs: Int = FtpsSession.REPLY_TIMEOUT_MS) {
     private val mutex = Mutex()

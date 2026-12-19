@@ -18,7 +18,12 @@ import java.io.InputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
-enum class TransferKind { UPLOAD, DOWNLOAD, OPEN }
+enum class TransferKind {
+    UPLOAD, DOWNLOAD, OPEN,
+
+    /** Deleting a file or a whole folder. [Transfer.doneBytes] counts deleted files, there are no bytes. */
+    DELETE,
+}
 
 enum class TransferStatus {
     QUEUED, RUNNING, WAITING_RETRY, DONE, FAILED, CANCELLED;
@@ -31,21 +36,27 @@ data class Transfer(
     val kind: TransferKind,
     val connectionId: String,
     val name: String,
-    /** Upload: target folder. Download/Open: remote file path. */
+    /** Upload: target folder. Download/Open/Delete: remote path of the file or folder. */
     val remotePath: String,
     val totalBytes: Long,
     val doneBytes: Long = 0,
     val status: TransferStatus = TransferStatus.QUEUED,
     val message: String? = null,
+    /** Delete: whether a folder is removed. */
+    val isDirectory: Boolean = false,
 ) {
     val progress: Float? get() = if (totalBytes > 0) (doneBytes.toFloat() / totalBytes).coerceIn(0f, 1f) else null
+
+    /** Delete: number of files removed so far. */
+    val filesDeleted: Int get() = if (kind == TransferKind.DELETE) doneBytes.toInt() else 0
 }
 
 private class TransferCancelled : RuntimeException()
 
 /**
- * Runs uploads and downloads one after another (one queue each), each on its own connection.
- * Failed transfers are retried with backoff; uploads continue where they stopped.
+ * Runs uploads, downloads and deletes: one queue each, each on its own connection, so the three run
+ * side by side while jobs of the same kind wait their turn. Failed jobs are retried with backoff;
+ * uploads continue where they stopped, deletes continue with what is left.
  *
  * Uploads are written to a hidden ".name.nasdrop-part" file first and renamed at the end,
  * so a half-finished upload never looks like a complete file on the NAS.
@@ -60,8 +71,8 @@ class TransferManager(
     val items: StateFlow<List<Transfer>> = _items.asStateFlow()
     val hasActive = items.map { list -> list.any { it.status.isActive } }.distinctUntilChanged()
 
-    /** Called (on a background thread) after an upload into [dir] finished. */
-    var onUploadFinished: ((connectionId: String, dir: String) -> Unit)? = null
+    /** Called (on a background thread) after an upload into [dir] finished or something in [dir] was deleted. */
+    var onRemoteChanged: ((connectionId: String, dir: String) -> Unit)? = null
 
     private sealed interface Spec {
         class Upload(val source: LocalSource, val dir: String) : Spec {
@@ -71,6 +82,18 @@ class TransferManager(
 
         class Download(val remotePath: String, val target: DownloadTarget) : Spec
         class Open(val remotePath: String, val file: File, val modifiedMillis: Long?) : Spec
+        class Delete(val remotePath: String, val isDirectory: Boolean) : Spec {
+            /** Files deleted by earlier attempts. */
+            @Volatile
+            var deletedBefore = 0
+
+            @Volatile
+            var attempted = false
+
+            /** The file being deleted when the connection broke; it may be gone without us being told. */
+            @Volatile
+            var inFlight: String? = null
+        }
     }
 
     private val specs = ConcurrentHashMap<Long, Spec>()
@@ -78,10 +101,12 @@ class TransferManager(
     private val ids = AtomicLong(1)
     private val uploadQueue = Channel<Long>(Channel.UNLIMITED)
     private val downloadQueue = Channel<Long>(Channel.UNLIMITED)
+    private val deleteQueue = Channel<Long>(Channel.UNLIMITED)
 
     init {
         scope.launch(Dispatchers.IO) { worker(uploadQueue) }
         scope.launch(Dispatchers.IO) { worker(downloadQueue) }
+        scope.launch(Dispatchers.IO) { worker(deleteQueue) }
         scope.launch { hasActive.collect { services.onTransfersActiveChanged(it) } }
     }
 
@@ -103,7 +128,24 @@ class TransferManager(
         )
     }
 
-    /** Downloads into the cache (if not cached yet) and opens the file with the system viewer. */
+    /** Queues deleting [entry] (a folder with everything in it). Returns false if it is already queued. */
+    fun enqueueDelete(connectionId: String, entry: RemoteEntry): Boolean {
+        val already = _items.value.any {
+            it.kind == TransferKind.DELETE && it.status.isActive && it.connectionId == connectionId &&
+                (entry.path == it.remotePath || entry.path.startsWith(it.remotePath.trimEnd('/') + "/"))
+        }
+        if (already) return false
+        add(
+            Transfer(
+                ids.getAndIncrement(), TransferKind.DELETE, connectionId, entry.name, entry.path,
+                totalBytes = -1, isDirectory = entry.isDirectory,
+            ),
+            Spec.Delete(entry.path, entry.isDirectory),
+            deleteQueue,
+        )
+        return true
+    }
+
     /** Where a file opened from the NAS is kept, so opening it again needs no download. */
     fun openCacheFile(connectionId: String, entry: RemoteEntry): File =
         File(File(services.cacheDir, "%08x".format((connectionId + entry.path).hashCode())), entry.name)
@@ -144,7 +186,11 @@ class TransferManager(
         if (t.status != TransferStatus.FAILED) return
         cancelled -= id
         update(id) { it.copy(status = TransferStatus.QUEUED, message = null) }
-        (if (t.kind == TransferKind.UPLOAD) uploadQueue else downloadQueue).trySend(id)
+        when (t.kind) {
+            TransferKind.UPLOAD -> uploadQueue
+            TransferKind.DELETE -> deleteQueue
+            else -> downloadQueue
+        }.trySend(id)
     }
 
     fun clearFinished() {
@@ -181,6 +227,7 @@ class TransferManager(
 
             var attempt = 0
             while (true) {
+                val doneBefore = current(id)?.doneBytes ?: 0
                 update(id) { it.copy(status = TransferStatus.RUNNING, message = null) }
                 try {
                     if (session == null || sessionConnection != connection) {
@@ -200,7 +247,13 @@ class TransferManager(
                 } catch (e: Exception) {
                     session?.close()
                     session = null
-                    if (!e.isTransient() || attempt >= RETRY_DELAYS_SECONDS.size) {
+                    // A job that got further than last time (e.g. a big folder delete the FritzBox keeps
+                    // interrupting) gets the full number of retries again.
+                    if ((current(id)?.doneBytes ?: 0) > doneBefore) attempt = 0
+                    // A refused delete gets one more try on a fresh connection: after a dropped connection
+                    // the server may answer for something that is already gone.
+                    val retryable = e.isTransient() || (spec is Spec.Delete && e is DeleteFailedException && attempt == 0)
+                    if (!retryable || attempt >= RETRY_DELAYS_SECONDS.size) {
                         cleanupAfterGiveUp(spec)
                         update(id) { it.copy(status = TransferStatus.FAILED, message = e.toUserMessage()) }
                         break
@@ -243,6 +296,7 @@ class TransferManager(
                 spec.target.complete()
                 notify("„${t.name}“ gespeichert in ${spec.target.description}")
             }
+            is Spec.Delete -> delete(session, t, spec, progress)
             is Spec.Open -> {
                 spec.file.parentFile?.mkdirs()
                 val tmp = File(spec.file.path + ".part")
@@ -289,7 +343,43 @@ class TransferManager(
             }
         }
         session.rename(partPath, RemotePath.join(spec.dir, finalName))
-        onUploadFinished?.invoke(t.connectionId, spec.dir)
+        onRemoteChanged?.invoke(t.connectionId, spec.dir)
+    }
+
+    private fun delete(session: FtpsSession, t: Transfer, spec: Spec.Delete, progress: (Long) -> Unit) {
+        val retry = spec.attempted
+        spec.attempted = true
+        // A retry after a lost connection: the last step may have worked without us hearing about it.
+        spec.inFlight?.let { if (retry && !session.exists(it)) spec.deletedBefore++ }
+        spec.inFlight = null
+        val gone = retry && !session.exists(spec.remotePath)
+        if (!gone) {
+            if (spec.isDirectory) {
+                val before = spec.deletedBefore
+                try {
+                    session.deleteRecursively(spec.remotePath, beforeDelete = { spec.inFlight = it }) { n ->
+                        spec.inFlight = null
+                        spec.deletedBefore = before + n
+                        progress((before + n).toLong())
+                    }
+                } finally {
+                    update(t.id) { it.copy(doneBytes = spec.deletedBefore.toLong()) }
+                }
+            } else {
+                session.delete(spec.remotePath, isDirectory = false)
+                spec.deletedBefore = 1
+            }
+        }
+        val files = if (spec.isDirectory) spec.deletedBefore else 1
+        update(t.id) { it.copy(doneBytes = files.toLong(), totalBytes = files.toLong()) }
+        notify(
+            if (spec.isDirectory) {
+                "Ordner „${t.name}“ gelöscht" + if (files > 0) " ($files ${if (files == 1) "Datei" else "Dateien"})" else ""
+            } else {
+                "„${t.name}“ gelöscht"
+            },
+        )
+        onRemoteChanged?.invoke(t.connectionId, RemotePath.parent(spec.remotePath) ?: "/")
     }
 
     private fun cleanupAfterGiveUp(spec: Spec) {
@@ -297,6 +387,7 @@ class TransferManager(
             is Spec.Download -> runCatching { spec.target.abort() }
             is Spec.Open -> runCatching { File(spec.file.path + ".part").delete() }
             is Spec.Upload -> Unit // the hidden part file stays; a retry can continue from it
+            is Spec.Delete -> Unit
         }
     }
 

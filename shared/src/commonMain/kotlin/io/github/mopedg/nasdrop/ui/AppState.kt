@@ -13,6 +13,8 @@ import io.github.mopedg.nasdrop.core.NasConnection
 import io.github.mopedg.nasdrop.core.PlatformServices
 import io.github.mopedg.nasdrop.core.RemoteEntry
 import io.github.mopedg.nasdrop.core.RemotePath
+import io.github.mopedg.nasdrop.core.Design
+import io.github.mopedg.nasdrop.core.TransferKind
 import io.github.mopedg.nasdrop.core.TransferManager
 import io.github.mopedg.nasdrop.core.UntrustedCertificateException
 import io.github.mopedg.nasdrop.core.toUserMessage
@@ -32,9 +34,9 @@ sealed interface Screen {
 
     /** Pick which folders of the drive are shown. */
     data object Folders : Screen
-}
 
-data class DeleteProgress(val name: String, val filesDeleted: Int)
+    data object Settings : Screen
+}
 
 sealed interface TestResult {
     data object Ok : TestResult
@@ -76,10 +78,6 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
     var pendingShare by mutableStateOf<List<LocalSource>>(emptyList())
         private set
 
-    /** A delete running in the background, shown above the file list. */
-    var deleting by mutableStateOf<DeleteProgress?>(null)
-        private set
-
     /** Desktop: something is being dragged over the window. */
     var dragHover by mutableStateOf(false)
 
@@ -97,15 +95,16 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
     fun isProtected(entry: RemoteEntry) = entry.path in folderScope.folders
 
     init {
-        transfers.onUploadFinished = { connectionId, dir ->
+        transfers.onRemoteChanged = { connectionId, dir ->
             scope.launch {
+                if (connectionId != activeConnection?.id || screen != Screen.Browser) return@launch
+                if (dir != currentPath) return@launch
+                // While many uploads into this folder run, refresh once at the end instead of after each.
                 val stillUploadingHere = transfers.items.value.any {
                     it.status.isActive && it.connectionId == connectionId && it.remotePath == dir &&
-                        it.kind == io.github.mopedg.nasdrop.core.TransferKind.UPLOAD
+                        it.kind == TransferKind.UPLOAD
                 }
-                if (!stillUploadingHere && connectionId == activeConnection?.id && dir == currentPath) {
-                    openDir(dir, showSpinner = false)
-                }
+                if (!stillUploadingHere) openDir(dir, showSpinner = false)
             }
         }
         if (screen == Screen.Browser) connectActive()
@@ -209,6 +208,24 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
         store.update { it.copy(gridView = !it.gridView) }
     }
 
+    // ---------- Settings ----------
+
+    fun openSettings() {
+        screen = Screen.Settings
+    }
+
+    fun closeSettings() {
+        screen = if (store.state.value.connections.isEmpty()) Screen.Setup(null) else Screen.Browser
+    }
+
+    fun setDesign(design: Design) {
+        store.update { it.copy(design = design) }
+    }
+
+    fun setProgressNotification(enabled: Boolean) {
+        store.update { it.copy(progressNotification = enabled) }
+    }
+
     // ---------- Browsing ----------
 
     fun openDir(requested: String, showSpinner: Boolean = true) {
@@ -254,7 +271,7 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
             screen = Screen.Browser
             return true
         }
-        if (s is Screen.Folders) {
+        if (s is Screen.Folders || s is Screen.Settings) {
             screen = Screen.Browser
             return true
         }
@@ -306,52 +323,49 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
         }
     }
 
-    /**
-     * Deletes on its own connection, so browsing stays usable while a big folder is removed or while
-     * the FritzBox takes long to answer.
-     */
+    /** Queues the delete; it runs in the background next to uploads, see [TransferManager]. */
     fun delete(entry: RemoteEntry) {
         if (isProtected(entry)) return
         val connection = activeConnection ?: return
-        if (deleting != null) {
-            _messages.tryEmit("Bitte warte, bis „${deleting?.name}“ gelöscht ist.")
+        if (!transfers.enqueueDelete(connection.id, entry)) {
+            _messages.tryEmit("„${entry.name}“ wird schon gelöscht.")
+        }
+    }
+
+    /** Folders shown when choosing where to move something: the visible folders and their subfolders. */
+    suspend fun listMoveTargets(path: String): List<RemoteEntry> {
+        val scopeNow = folderScope
+        if (scopeNow.isVirtualRoot(path)) return scopeNow.virtualEntries()
+        val c = client ?: throw IllegalStateException("Nicht verbunden")
+        return c.list(path).filter { it.isDirectory }
+    }
+
+    /**
+     * Moves a file or folder into [targetDir] on the same drive. The FritzBox only changes where it is
+     * listed, so even big folders move instantly.
+     */
+    fun move(entry: RemoteEntry, targetDir: String) {
+        if (isProtected(entry)) return
+        val c = client ?: return
+        val target = FolderScope.normalize(targetDir)
+        val from = RemotePath.parent(entry.path) ?: "/"
+        if (target == from) return
+        if (entry.isDirectory && (target == entry.path || target.startsWith(entry.path.trimEnd('/') + "/"))) {
+            _messages.tryEmit("Ein Ordner kann nicht in sich selbst verschoben werden.")
             return
         }
-        deleting = DeleteProgress(entry.name, 0)
         scope.launch {
             try {
-                val files = withContext(Dispatchers.IO) {
-                    FtpsSession.open(connection).use { session ->
-                        if (entry.isDirectory) {
-                            session.deleteRecursively(entry.path) { n ->
-                                scope.launch { deleting = DeleteProgress(entry.name, n) }
-                            }
-                        } else {
-                            session.delete(entry.path, isDirectory = false)
-                            1
-                        }
-                    }
+                if (c.list(target).any { it.name.equals(entry.name, ignoreCase = true) }) {
+                    _messages.tryEmit("In „${RemotePath.name(target)}“ gibt es schon etwas mit dem Namen „${entry.name}“.")
+                    return@launch
                 }
-                _messages.tryEmit(
-                    if (entry.isDirectory) {
-                        "Ordner „${entry.name}“ gelöscht" + if (files > 0) " ($files ${if (files == 1) "Datei" else "Dateien"})" else ""
-                    } else {
-                        "„${entry.name}“ gelöscht"
-                    },
-                )
+                c.rename(entry.path, RemotePath.join(target, entry.name))
+                _messages.tryEmit("„${entry.name}“ nach „${RemotePath.name(target).ifEmpty { "/" }}“ verschoben")
+                refresh()
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                val text = if (e is java.net.SocketTimeoutException) {
-                    "Die FritzBox hat beim Löschen von „${entry.name}“ nicht mehr geantwortet. Das liegt meist an " +
-                        "der Festplatte selbst. Schließ sie an einen Windows-PC an und lass sie prüfen (Rechtsklick auf " +
-                        "das Laufwerk → Eigenschaften → Tools → Fehlerüberprüfung)."
-                } else {
-                    "Löschen fehlgeschlagen: ${e.toUserMessage()}"
-                }
-                _messages.tryEmit(text)
-            } finally {
-                deleting = null
-                refresh()
+                _messages.tryEmit("Verschieben fehlgeschlagen: ${e.toUserMessage()}")
             }
         }
     }

@@ -1,16 +1,13 @@
 package io.github.mopedg.nasdrop.ui
 
-import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.ui.graphics.Color
 
 /**
  * @param onPickMedia Android: open the photo/video picker. Null on desktop.
@@ -22,7 +19,8 @@ fun NasDropApp(
     onPickFiles: () -> Unit,
     onPickMedia: (() -> Unit)? = null,
 ) {
-    NasDropTheme {
+    val stored by state.store.state.collectAsState()
+    NasDropTheme(stored.design) {
         val snackbar = remember { SnackbarHostState() }
         LaunchedEffect(state) {
             state.messages.collect { text ->
@@ -39,27 +37,8 @@ fun NasDropApp(
                 is Screen.Setup -> SetupScreen(state, screen.editing, snackbar)
                 Screen.Browser -> BrowserScreen(state, snackbar, onPickFiles, onPickMedia)
                 Screen.Folders -> FolderPickerScreen(state, snackbar)
+                Screen.Settings -> SettingsScreen(state, showNotificationOption = onPickMedia != null)
             }
         }
     }
-}
-
-@Composable
-fun NasDropTheme(content: @Composable () -> Unit) {
-    val colors = if (isSystemInDarkTheme()) {
-        darkColorScheme(
-            primary = Color(0xFF9CC9FF),
-            onPrimary = Color(0xFF003258),
-            primaryContainer = Color(0xFF00497D),
-            onPrimaryContainer = Color(0xFFD0E4FF),
-        )
-    } else {
-        lightColorScheme(
-            primary = Color(0xFF0B61A4),
-            onPrimary = Color.White,
-            primaryContainer = Color(0xFFD0E4FF),
-            onPrimaryContainer = Color(0xFF001D36),
-        )
-    }
-    MaterialTheme(colorScheme = colors, content = content)
 }

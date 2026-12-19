@@ -82,6 +82,22 @@ class FtpsIntegrationTest {
     }
 
     @Test
+    fun moveIntoAnotherFolderIsARename() {
+        if (port == null) return
+        File(root, "Quelle/Album").mkdirs()
+        File(root, "Quelle/Album/bild.jpg").writeText("bild")
+        File(root, "Quelle/foto.jpg").writeText("foto")
+        File(root, "Ziel2").mkdirs()
+        FtpsSession.open(pinned()).use { s ->
+            s.rename("/Quelle/foto.jpg", "/Ziel2/foto.jpg")
+            s.rename("/Quelle/Album", "/Ziel2/Album")
+        }
+        assertEquals("foto", File(root, "Ziel2/foto.jpg").readText())
+        assertEquals("bild", File(root, "Ziel2/Album/bild.jpg").readText())
+        assertEquals(0, File(root, "Quelle").list()!!.size)
+    }
+
+    @Test
     fun deletesFolderWithContents() {
         if (port == null) return
         File(root, "Weg/Unter/Tiefer").mkdirs()
@@ -184,6 +200,49 @@ class FtpsIntegrationTest {
         assertEquals("schon da", File(root, "Upload/video.mp4").readText())
         assertTrue(File(root, "Upload").list()!!.none { it.endsWith(FtpsSession.PART_SUFFIX) })
         assertEquals(2, opens)
+    }
+
+    @Test
+    fun bigDeleteSurvivesDroppedConnectionsAndRunsNextToUploads() = runBlocking {
+        if (port == null) return@runBlocking
+        val connection = pinned()
+        for (sub in listOf("A", "B", "C")) {
+            File(root, "Abbruch/$sub").mkdirs()
+            repeat(40) { File(root, "Abbruch/$sub/bild$it.jpg").writeText("x") }
+        }
+        File(root, "Abbruch/.nomedia").writeText("")
+        File(root, "Zweiter").mkdirs()
+        File(root, "Zweiter/a.txt").writeText("a")
+        File(root, "Ziel").mkdirs()
+
+        val manager = TransferManager(scope, FakeServices(), { connection }) {}
+        val entries = FtpsSession.open(connection).use { s -> s.list("/") }
+        manager.enqueueDelete(connection.id, entries.single { it.name == "Abbruch" })
+        // A second delete is queued behind the first; deleting it twice is refused.
+        assertTrue(manager.enqueueDelete(connection.id, entries.single { it.name == "Zweiter" }))
+        assertTrue(!manager.enqueueDelete(connection.id, entries.single { it.name == "Zweiter" }))
+        // Uploads don't wait for the deletes.
+        manager.enqueueUploads(connection.id, "/Ziel", listOf(bytesSource("neu.txt", "hallo".toByteArray())))
+
+        val uploadDone = withTimeout(30_000) {
+            manager.items.first { l -> l.any { it.kind == TransferKind.UPLOAD && it.status == TransferStatus.DONE } }
+        }
+        assertTrue(uploadDone.any { it.kind == TransferKind.DELETE && it.status.isActive }, "upload waited for the deletes")
+
+        val done = withTimeout(120_000) { manager.items.first { l -> l.none { it.status.isActive } } }
+        val deletes = done.filter { it.kind == TransferKind.DELETE }
+        deletes.forEach { assertEquals(TransferStatus.DONE, it.status, it.message) }
+        // 120 pictures + .nomedia; files whose confirmation was lost with the connection count too.
+        assertEquals(121, deletes.first { it.name == "Abbruch" }.filesDeleted)
+        assertTrue(!File(root, "Abbruch").exists())
+        assertTrue(!File(root, "Zweiter").exists())
+        assertEquals("hallo", File(root, "Ziel/neu.txt").readText())
+    }
+
+    private fun bytesSource(name: String, data: ByteArray) = object : LocalSource {
+        override val name = name
+        override val size = data.size.toLong()
+        override fun open(): InputStream = ByteArrayInputStream(data)
     }
 
     @Test

@@ -59,6 +59,11 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.LocalTextStyle
+import androidx.compose.material.icons.filled.Settings
+import io.github.mopedg.nasdrop.core.TransferKind
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -89,10 +94,25 @@ fun BrowserScreen(
     var confirmRemove by remember { mutableStateOf(false) }
     var toDelete by remember { mutableStateOf<RemoteEntry?>(null) }
     var toRename by remember { mutableStateOf<RemoteEntry?>(null) }
+    var toMove by remember { mutableStateOf<RemoteEntry?>(null) }
+    val modern = isModern
+    val jobs by state.transfers.items.collectAsState()
+    val deletingPaths = jobs
+        .filter { it.kind == TransferKind.DELETE && it.status.isActive && it.connectionId == active?.id }
+        .map { it.remotePath }
 
     Scaffold(
         topBar = {
             TopAppBar(
+                colors = if (modern) {
+                    TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.background,
+                        scrolledContainerColor = MaterialTheme.colorScheme.background,
+                        actionIconContentColor = MaterialTheme.colorScheme.primary,
+                    )
+                } else {
+                    TopAppBarDefaults.topAppBarColors()
+                },
                 title = {
                     ConnectionSwitcher(
                         title = active?.name ?: "NasDrop",
@@ -144,6 +164,12 @@ fun BrowserScreen(
                                 leadingIcon = { Icon(Icons.Filled.LinkOff, null) },
                                 onClick = { menu = false; confirmRemove = true },
                             )
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = { Text("Einstellungen") },
+                                leadingIcon = { Icon(Icons.Filled.Settings, null) },
+                                onClick = { menu = false; state.openSettings() },
+                            )
                         }
                     }
                 },
@@ -158,11 +184,22 @@ fun BrowserScreen(
         },
     ) { padding ->
         Column(Modifier.padding(padding).fillMaxSize()) {
+            val crumbs = state.folderScope.crumbs(state.currentPath)
             Breadcrumbs(
-                crumbs = state.folderScope.crumbs(state.currentPath),
+                crumbs = crumbs,
                 onNavigate = { state.openDir(it) },
                 onHome = { state.openDir(state.folderScope.home) },
             )
+            if (modern) {
+                // Large title with the open folder, as the anchor of the page.
+                Text(
+                    crumbs.lastOrNull()?.first ?: "Übersicht",
+                    style = MaterialTheme.typography.displaySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 8.dp),
+                )
+            }
 
             if (state.pendingShare.isNotEmpty()) {
                 ShareBanner(
@@ -187,20 +224,6 @@ fun BrowserScreen(
                     onPickMedia = onPickMedia,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                 )
-            }
-
-            state.deleting?.let { progress ->
-                Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
-                    Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                        Spacer(Modifier.width(12.dp))
-                        Text(
-                            "„${progress.name}“ wird gelöscht …" +
-                                if (progress.filesDeleted > 0) " (${progress.filesDeleted} Dateien)" else "",
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
-                    }
-                }
             }
 
             TransfersPanel(state.transfers, Modifier.padding(horizontal = 16.dp))
@@ -237,8 +260,10 @@ fun BrowserScreen(
                             onOpen = { if (it.isDirectory) state.openDir(it.path) else state.open(it) },
                             onDownload = state::download,
                             onRename = { toRename = it },
+                            onMove = { toMove = it },
                             onDelete = { toDelete = it },
                             canEdit = { !state.isProtected(it) },
+                            isBeingDeleted = { e -> deletingPaths.any { e.path == it || e.path.startsWith("$it/") } },
                         )
                         if (stored.gridView) {
                             FileGrid(state, state.entries, actions)
@@ -272,6 +297,15 @@ fun BrowserScreen(
             confirm = "Umbenennen",
             onConfirm = { toRename = null; state.rename(entry, it) },
             onDismiss = { toRename = null },
+        )
+    }
+    toMove?.let { entry ->
+        MoveDialog(
+            state = state,
+            entry = entry,
+            start = state.currentPath,
+            onMove = { target -> toMove = null; state.move(entry, target) },
+            onDismiss = { toMove = null },
         )
     }
     toDelete?.let { entry ->
@@ -363,20 +397,35 @@ private fun Breadcrumbs(
             .padding(horizontal = 12.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        val modern = isModern
         IconButton(onClick = onHome) {
-            Icon(Icons.Filled.Home, contentDescription = "Startordner")
+            Icon(
+                Icons.Filled.Home,
+                contentDescription = "Startordner",
+                tint = if (modern) MaterialTheme.colorScheme.primary else LocalContentColor.current,
+            )
         }
         crumbs.forEachIndexed { i, (label, full) ->
-            Icon(Icons.Filled.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            Icon(
+                Icons.Filled.ChevronRight,
+                null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = if (modern) Modifier.size(18.dp) else Modifier,
+            )
             val last = i == crumbs.lastIndex
             Text(
                 label,
                 modifier = Modifier
                     .clip(RoundedCornerShape(6.dp))
                     .clickable(enabled = !last) { onNavigate(full) }
-                    .padding(horizontal = 6.dp, vertical = 8.dp),
-                fontWeight = if (last) FontWeight.SemiBold else FontWeight.Normal,
-                color = if (last) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary,
+                    .padding(horizontal = 6.dp, vertical = if (modern) 4.dp else 8.dp),
+                style = if (modern) MaterialTheme.typography.bodyMedium else LocalTextStyle.current,
+                fontWeight = if (last && !modern) FontWeight.SemiBold else FontWeight.Normal,
+                color = when {
+                    last && modern -> MaterialTheme.colorScheme.onSurfaceVariant
+                    last -> MaterialTheme.colorScheme.onSurface
+                    else -> MaterialTheme.colorScheme.primary
+                },
                 maxLines = 1,
             )
         }

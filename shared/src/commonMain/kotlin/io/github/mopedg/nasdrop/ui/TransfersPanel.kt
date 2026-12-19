@@ -14,6 +14,10 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Replay
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Upload
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Card
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -44,8 +48,10 @@ fun TransfersPanel(manager: TransferManager, modifier: Modifier = Modifier) {
 
     val active = items.filter { it.status.isActive }
     val failed = items.count { it.status == TransferStatus.FAILED }
-    val activeTotal = active.sumOf { it.totalBytes.coerceAtLeast(0) }
-    val activeDone = active.sumOf { it.doneBytes }
+    // Deletes count files, not bytes: they don't take part in the overall bar.
+    val withBytes = active.filter { it.kind != TransferKind.DELETE }
+    val activeTotal = withBytes.sumOf { it.totalBytes.coerceAtLeast(0) }
+    val activeDone = withBytes.sumOf { it.doneBytes }
 
     Card(modifier.fillMaxWidth().padding(bottom = 8.dp)) {
         Row(
@@ -59,9 +65,9 @@ fun TransfersPanel(manager: TransferManager, modifier: Modifier = Modifier) {
                     if (done > 0) add("$done fertig")
                     if (failed > 0) add("$failed fehlgeschlagen")
                 }.joinToString(" · ")
-                Text("Übertragungen: $summary", style = MaterialTheme.typography.titleSmall)
+                Text("Aufgaben: $summary", style = MaterialTheme.typography.titleSmall)
                 if (active.isNotEmpty()) {
-                    val fraction = if (activeTotal > 0) activeDone.toFloat() / activeTotal else null
+                    val fraction = if (activeTotal > 0 && withBytes.size == active.size) activeDone.toFloat() / activeTotal else null
                     if (fraction != null) {
                         LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
                     } else {
@@ -93,23 +99,43 @@ private fun TransferRow(t: Transfer, manager: TransferManager) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        Icon(
+            when (t.kind) {
+                TransferKind.UPLOAD -> Icons.Filled.Upload
+                TransferKind.DELETE -> Icons.Filled.Delete
+                else -> Icons.Filled.Download
+            },
+            contentDescription = when (t.kind) {
+                TransferKind.UPLOAD -> "Hochladen"
+                TransferKind.DELETE -> "Löschen"
+                else -> "Herunterladen"
+            },
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(20.dp),
+        )
         Column(Modifier.weight(1f)) {
-            val arrow = if (t.kind == TransferKind.UPLOAD) "↑" else "↓"
-            Text("$arrow ${t.name}", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+            Text(t.name, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
             val status = when (t.status) {
-                TransferStatus.QUEUED -> "Wartet …"
-                TransferStatus.RUNNING -> buildString {
-                    append(formatBytes(t.doneBytes))
-                    if (t.totalBytes >= 0) append(" von ${formatBytes(t.totalBytes)}")
+                TransferStatus.QUEUED -> if (t.kind == TransferKind.DELETE) "Wartet auf Löschen …" else "Wartet …"
+                TransferStatus.RUNNING -> if (t.kind == TransferKind.DELETE) {
+                    if (t.isDirectory) "Wird gelöscht … ${t.filesDeleted} ${if (t.filesDeleted == 1) "Datei" else "Dateien"}" else "Wird gelöscht …"
+                } else {
+                    buildString {
+                        append(formatBytes(t.doneBytes))
+                        if (t.totalBytes >= 0) append(" von ${formatBytes(t.totalBytes)}")
+                    }
                 }
                 TransferStatus.WAITING_RETRY -> t.message ?: "Neuer Versuch gleich …"
                 TransferStatus.DONE -> when (t.kind) {
                     TransferKind.UPLOAD -> "Hochgeladen"
                     TransferKind.DOWNLOAD -> "Heruntergeladen"
                     TransferKind.OPEN -> "Geöffnet"
+                    TransferKind.DELETE ->
+                        if (t.isDirectory) "Gelöscht (${t.filesDeleted} ${if (t.filesDeleted == 1) "Datei" else "Dateien"})" else "Gelöscht"
                 }
                 TransferStatus.FAILED -> "Fehler: ${t.message ?: ""}"
-                TransferStatus.CANCELLED -> "Abgebrochen"
+                TransferStatus.CANCELLED ->
+                    if (t.kind == TransferKind.DELETE && t.filesDeleted > 0) "Abgebrochen (${t.filesDeleted} schon gelöscht)" else "Abgebrochen"
             }
             Text(
                 status,
@@ -119,7 +145,7 @@ private fun TransferRow(t: Transfer, manager: TransferManager) {
                 overflow = TextOverflow.Ellipsis,
             )
             if (t.status == TransferStatus.RUNNING) {
-                val p = t.progress
+                val p = if (t.kind == TransferKind.DELETE) null else t.progress
                 if (p != null) {
                     LinearProgressIndicator(progress = { p }, modifier = Modifier.fillMaxWidth().padding(top = 4.dp))
                 } else {

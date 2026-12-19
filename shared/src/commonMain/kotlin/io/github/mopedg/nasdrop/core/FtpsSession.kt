@@ -143,8 +143,11 @@ class FtpsSession private constructor(private val ftp: FTPSClient, useMlsd: Bool
         if (!ok) throw remoteError()
     }
 
-    /** Deletes a folder with everything in it. [onDeleted] gets the number of files removed so far. */
-    fun deleteRecursively(path: String, onDeleted: (Int) -> Unit = {}): Int {
+    /**
+     * Deletes a folder with everything in it. [onDeleted] gets the number of files removed so far;
+     * [beforeDelete] gets each file just before it is deleted.
+     */
+    fun deleteRecursively(path: String, beforeDelete: (String) -> Unit = {}, onDeleted: (Int) -> Unit = {}): Int {
         var count = 0
         fun walk(dir: String) {
             val content = try {
@@ -156,6 +159,7 @@ class FtpsSession private constructor(private val ftp: FTPSClient, useMlsd: Bool
                 if (entry.isDirectory) {
                     walk(entry.path)
                 } else {
+                    beforeDelete(entry.path)
                     try {
                         delete(entry.path, isDirectory = false)
                     } catch (e: RemoteException) {
@@ -172,6 +176,17 @@ class FtpsSession private constructor(private val ftp: FTPSClient, useMlsd: Bool
         }
         walk(path)
         return count
+    }
+
+    /** Whether [path] (file or folder) is still there, judged from its parent folder's listing. */
+    fun exists(path: String): Boolean {
+        val parent = RemotePath.parent(path) ?: return true
+        val name = RemotePath.name(path)
+        return try {
+            list(parent, includeHidden = true).any { it.name == name }
+        } catch (e: RemoteException) {
+            if (e.permanent) false else throw e
+        }
     }
 
     fun deleteQuietly(path: String) {

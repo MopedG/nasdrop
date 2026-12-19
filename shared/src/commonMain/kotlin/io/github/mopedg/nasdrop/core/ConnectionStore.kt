@@ -14,7 +14,14 @@ data class StoredState(
     val lastPaths: Map<String, String> = emptyMap(),
     /** Show folders as a grid of preview tiles instead of a list. */
     val gridView: Boolean = false,
+    val design: Design = Design.CLASSIC,
+    /** Android: show progress (with a bar) as a notification while jobs run. */
+    val progressNotification: Boolean = true,
 )
+
+/** Look of the app, chosen in the settings. */
+@Serializable
+enum class Design { CLASSIC, MODERN }
 
 /** Saved connections (including passwords), persisted encrypted via [SecureStorage]. */
 class ConnectionStore(private val storage: SecureStorage) {

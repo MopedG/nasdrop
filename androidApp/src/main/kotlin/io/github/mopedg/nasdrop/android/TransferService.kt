@@ -18,6 +18,9 @@ import io.github.mopedg.nasdrop.core.TransferStatus
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.sample
 import kotlinx.coroutines.launch
 
@@ -30,6 +33,9 @@ class TransferService : Service() {
     private val scope = MainScope()
     private var observer: Job? = null
 
+    /** The user's choice in the settings: progress in the notification, or only a quiet hint. */
+    private var detailed = true
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -41,9 +47,13 @@ class TransferService : Service() {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
         )
         if (observer == null) {
-            val manager = (application as NasDropApplication).state.transfers
+            val appState = (application as NasDropApplication).state
+            val manager = appState.transfers
             observer = scope.launch {
-                manager.items.sample(500).collect { items ->
+                combine(manager.items, appState.store.state.map { it.progressNotification }.distinctUntilChanged()) { items, show ->
+                    detailed = show
+                    items
+                }.sample(500).collect { items ->
                     if (items.none { it.status.isActive }) {
                         finish(items)
                     } else {
@@ -69,9 +79,12 @@ class TransferService : Service() {
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         val failed = items.count { it.status == TransferStatus.FAILED }
         val uploaded = items.count { it.status == TransferStatus.DONE && it.kind == TransferKind.UPLOAD }
-        if (failed > 0 || uploaded > 0) {
+        val deleted = items.count { it.status == TransferStatus.DONE && it.kind == TransferKind.DELETE }
+        // Errors are always reported; success only if the user wants progress notifications.
+        if (failed > 0 || (detailed && (uploaded > 0 || deleted > 0))) {
             val text = buildList {
                 if (uploaded > 0) add(if (uploaded == 1) "1 Datei hochgeladen" else "$uploaded Dateien hochgeladen")
+                if (deleted > 0) add(if (deleted == 1) "1 Mal gelöscht" else "$deleted Mal gelöscht")
                 if (failed > 0) add("$failed fehlgeschlagen")
             }.joinToString(", ")
             val done = NotificationCompat.Builder(this, CHANNEL_ID)
@@ -87,34 +100,44 @@ class TransferService : Service() {
     }
 
     private fun buildNotification(items: List<Transfer>): Notification {
-        val active = items.filter { it.status.isActive }
-        val total = active.sumOf { it.totalBytes.coerceAtLeast(0) }
-        val done = active.sumOf { it.doneBytes }
-        val uploads = active.count { it.kind == TransferKind.UPLOAD }
-        val title = when {
-            active.isEmpty() -> "Übertragung startet …"
-            uploads == active.size -> if (uploads == 1) "Lade 1 Datei hoch" else "Lade $uploads Dateien hoch"
-            uploads == 0 -> if (active.size == 1) "Lade 1 Datei herunter" else "Lade ${active.size} Dateien herunter"
-            else -> "${active.size} Übertragungen"
-        }
-        val running = active.firstOrNull { it.status == TransferStatus.RUNNING }
-        val retrying = active.firstOrNull { it.status == TransferStatus.WAITING_RETRY }
-        val text = when {
-            retrying != null && running == null -> "Verbindung unterbrochen – versuche es gleich erneut"
-            running != null -> running.name
-            else -> "Wartet …"
-        }
-        val percent = if (total > 0) ((done * 100) / total).toInt() else 0
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_nasdrop)
-            .setContentTitle(title)
-            .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
-            .setProgress(100, percent, total <= 0)
             .setContentIntent(openAppIntent())
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+        if (!detailed) {
+            return builder.setContentTitle("NasDrop arbeitet im Hintergrund").build()
+        }
+        val active = items.filter { it.status.isActive }
+        val withBytes = active.filter { it.kind != TransferKind.DELETE }
+        val total = withBytes.sumOf { it.totalBytes.coerceAtLeast(0) }
+        val done = withBytes.sumOf { it.doneBytes }
+        val uploads = active.count { it.kind == TransferKind.UPLOAD }
+        val deletes = active.filter { it.kind == TransferKind.DELETE }
+        val title = when {
+            active.isEmpty() -> "Startet …"
+            uploads == active.size -> if (uploads == 1) "Lade 1 Datei hoch" else "Lade $uploads Dateien hoch"
+            deletes.size == active.size -> if (deletes.size == 1) "Lösche „${deletes[0].name}“" else "${deletes.size} Löschvorgänge"
+            uploads == 0 && deletes.isEmpty() ->
+                if (active.size == 1) "Lade 1 Datei herunter" else "Lade ${active.size} Dateien herunter"
+            else -> "${active.size} Aufgaben"
+        }
+        val running = active.filter { it.status == TransferStatus.RUNNING }
+        val retrying = active.firstOrNull { it.status == TransferStatus.WAITING_RETRY }
+        val text = when {
+            retrying != null && running.isEmpty() -> "Verbindung unterbrochen – versuche es gleich erneut"
+            running.isNotEmpty() -> running.joinToString(" · ") { t ->
+                if (t.kind == TransferKind.DELETE && t.isDirectory) "${t.name}: ${t.filesDeleted} gelöscht" else t.name
+            }
+            else -> "Wartet …"
+        }
+        val percent = if (total > 0) ((done * 100) / total).toInt() else 0
+        return builder
+            .setContentTitle(title)
+            .setContentText(text)
+            .setProgress(100, percent, total <= 0 || withBytes.size != active.size)
             .build()
     }
 
@@ -130,7 +153,7 @@ class TransferService : Service() {
         if (nm.getNotificationChannel(CHANNEL_ID) == null) {
             nm.createNotificationChannel(
                 NotificationChannel(CHANNEL_ID, "Übertragungen", NotificationManager.IMPORTANCE_LOW).apply {
-                    description = "Fortschritt beim Hoch- und Herunterladen"
+                    description = "Fortschritt beim Hochladen, Herunterladen und Löschen"
                 },
             )
         }

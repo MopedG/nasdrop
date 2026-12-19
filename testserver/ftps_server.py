@@ -17,7 +17,17 @@ auth.add_user("nasdrop", "geheim", root, perm="elradfmwMT")
 
 
 class Handler(TLS_FTPHandler):
+    deletes = 0
+
     def ftp_DELE(self, path):
+        # Inside a folder named "Abbruch...": every 50th delete on a connection removes the file but
+        # drops the connection before answering, like a FritzBox giving up in the middle of a big delete.
+        if "/Abbruch" in path:
+            self.deletes += 1
+            if self.deletes % 50 == 0:
+                self.run_as_current_user(self.fs.remove, path)
+                self.close()
+                return
         # NASDROP_TEST_HANG=1: deleting a file whose name starts with "haengt" never answers,
         # like a FritzBox stuck on a damaged disk.
         if os.environ.get("NASDROP_TEST_HANG") and os.path.basename(path).startswith("haengt"):

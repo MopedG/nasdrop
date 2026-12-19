@@ -21,10 +21,21 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.MoreHoriz
+import androidx.compose.material3.FloatingActionButtonDefaults
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.automirrored.filled.DriveFileMove
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
@@ -60,30 +71,45 @@ class EntryActions(
     val onOpen: (RemoteEntry) -> Unit,
     val onDownload: (RemoteEntry) -> Unit,
     val onRename: (RemoteEntry) -> Unit,
+    val onMove: (RemoteEntry) -> Unit,
     val onDelete: (RemoteEntry) -> Unit,
     val canEdit: (RemoteEntry) -> Boolean,
+    /** Queued or running delete: shown dimmed and can't be used any more. */
+    val isBeingDeleted: (RemoteEntry) -> Boolean = { false },
 ) {
     /** A picked folder on the start screen has nothing to offer (no rename/delete, no download). */
-    fun hasMenu(entry: RemoteEntry) = !entry.isDirectory || canEdit(entry)
+    fun hasMenu(entry: RemoteEntry) = (!entry.isDirectory || canEdit(entry)) && !isBeingDeleted(entry)
 }
 
 /** Room at the bottom so the upload button does not cover the last row. */
 private val BottomPadding = PaddingValues(bottom = 96.dp)
 
+private fun details(entry: RemoteEntry, deleting: Boolean): String =
+    if (deleting) {
+        "Wird gelöscht …"
+    } else {
+        listOfNotNull(
+            if (entry.isDirectory) null else formatBytes(entry.size),
+            formatDate(entry.modifiedMillis).ifEmpty { null },
+        ).joinToString(" · ")
+    }
+
 @Composable
 fun FileList(state: AppState, entries: List<RemoteEntry>, actions: EntryActions) {
+    if (isModern) {
+        ModernFileList(state, entries, actions)
+        return
+    }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = BottomPadding) {
         items(entries, key = { it.path }) { entry ->
             var menu by remember { mutableStateOf(false) }
+            val deleting = actions.isBeingDeleted(entry)
             ListItem(
-                modifier = Modifier.clickable { actions.onOpen(entry) },
+                modifier = Modifier.alpha(if (deleting) 0.4f else 1f).clickable(enabled = !deleting) { actions.onOpen(entry) },
                 leadingContent = { EntryPreview(state, entry, size = 48.dp, iconSize = 24.dp) },
                 headlineContent = { Text(entry.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
                 supportingContent = {
-                    val details = listOfNotNull(
-                        if (entry.isDirectory) null else formatBytes(entry.size),
-                        formatDate(entry.modifiedMillis).ifEmpty { null },
-                    ).joinToString(" · ")
+                    val details = details(entry, deleting)
                     if (details.isNotEmpty()) Text(details)
                 },
                 trailingContent = trailing@{
@@ -100,24 +126,103 @@ fun FileList(state: AppState, entries: List<RemoteEntry>, actions: EntryActions)
     }
 }
 
+/** One rounded group with thin separators, like a settings list. */
+@Composable
+private fun ModernFileList(state: AppState, entries: List<RemoteEntry>, actions: EntryActions) {
+    val colors = MaterialTheme.colorScheme
+    val radius = 14.dp
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 96.dp),
+    ) {
+        itemsIndexed(entries, key = { _, e -> e.path }) { index, entry ->
+            var menu by remember { mutableStateOf(false) }
+            val deleting = actions.isBeingDeleted(entry)
+            val first = index == 0
+            val last = index == entries.lastIndex
+            val shape = RoundedCornerShape(
+                topStart = if (first) radius else 0.dp,
+                topEnd = if (first) radius else 0.dp,
+                bottomStart = if (last) radius else 0.dp,
+                bottomEnd = if (last) radius else 0.dp,
+            )
+            Column(Modifier.clip(shape).background(colors.surfaceContainerHighest)) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 60.dp)
+                        .clickable(enabled = !deleting) { actions.onOpen(entry) }
+                        .alpha(if (deleting) 0.4f else 1f)
+                        .padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    EntryPreview(state, entry, size = 40.dp, iconSize = if (entry.isDirectory) 34.dp else 22.dp)
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            entry.name,
+                            style = MaterialTheme.typography.bodyLarge,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        val details = details(entry, deleting)
+                        if (details.isNotEmpty()) {
+                            Text(details, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                        }
+                    }
+                    if (actions.hasMenu(entry)) {
+                        Box {
+                            IconButton(onClick = { menu = true }) {
+                                Icon(
+                                    Icons.Filled.MoreHoriz,
+                                    contentDescription = "Aktionen für ${entry.name}",
+                                    tint = colors.onSurfaceVariant,
+                                )
+                            }
+                            EntryMenu(menu, { menu = false }, entry, actions)
+                        }
+                    } else if (entry.isDirectory) {
+                        Spacer(Modifier.width(12.dp))
+                    }
+                    if (entry.isDirectory) {
+                        Icon(
+                            Icons.Filled.ChevronRight,
+                            contentDescription = null,
+                            tint = colors.outline,
+                            modifier = Modifier.padding(end = 8.dp).size(20.dp),
+                        )
+                    }
+                }
+                if (!last) {
+                    Box(Modifier.padding(start = 66.dp).fillMaxWidth().height(0.5.dp).background(colors.outlineVariant))
+                }
+            }
+        }
+    }
+}
+
 /** Tiles with previews; long-press for the actions menu. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun FileGrid(state: AppState, entries: List<RemoteEntry>, actions: EntryActions) {
+    val modern = isModern
     LazyVerticalGrid(
         columns = GridCells.Adaptive(minSize = 108.dp),
-        modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp),
+        modifier = Modifier.fillMaxSize().padding(horizontal = if (modern) 12.dp else 8.dp),
         contentPadding = BottomPadding,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (modern) 10.dp else 6.dp),
+        verticalArrangement = Arrangement.spacedBy(if (modern) 12.dp else 6.dp),
     ) {
         items(entries, key = { it.path }) { entry ->
             var menu by remember { mutableStateOf(false) }
+            val deleting = actions.isBeingDeleted(entry)
             Box {
                 Column(
                     Modifier
                         .clip(RoundedCornerShape(12.dp))
+                        .alpha(if (deleting) 0.4f else 1f)
                         .combinedClickable(
+                            enabled = !deleting,
                             onClick = { actions.onOpen(entry) },
                             onLongClick = { if (actions.hasMenu(entry)) menu = true },
                             onLongClickLabel = "Aktionen",
@@ -129,17 +234,25 @@ fun FileGrid(state: AppState, entries: List<RemoteEntry>, actions: EntryActions)
                         state,
                         entry,
                         size = null,
-                        iconSize = 40.dp,
+                        iconSize = if (modern && entry.isDirectory) 56.dp else 40.dp,
                         modifier = Modifier.fillMaxWidth().aspectRatio(1f),
+                        tile = true,
                     )
                     Text(
                         entry.name,
-                        style = MaterialTheme.typography.bodySmall,
+                        style = if (modern) MaterialTheme.typography.labelMedium else MaterialTheme.typography.bodySmall,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         textAlign = TextAlign.Center,
                         modifier = Modifier.padding(top = 4.dp, start = 2.dp, end = 2.dp),
                     )
+                    if (deleting) {
+                        Text(
+                            "Wird gelöscht …",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
                 EntryMenu(menu, { menu = false }, entry, actions)
             }
@@ -169,6 +282,11 @@ private fun EntryMenu(expanded: Boolean, onDismiss: () -> Unit, entry: RemoteEnt
                 onClick = { onDismiss(); actions.onRename(entry) },
             )
             DropdownMenuItem(
+                text = { Text("Verschieben …") },
+                leadingIcon = { Icon(Icons.AutoMirrored.Filled.DriveFileMove, null) },
+                onClick = { onDismiss(); actions.onMove(entry) },
+            )
+            DropdownMenuItem(
                 text = { Text("Löschen") },
                 leadingIcon = { Icon(Icons.Filled.Delete, null) },
                 onClick = { onDismiss(); actions.onDelete(entry) },
@@ -188,7 +306,10 @@ fun EntryPreview(
     size: Dp?,
     iconSize: Dp,
     modifier: Modifier = Modifier,
+    /** Grid tile: always on a filled background. */
+    tile: Boolean = false,
 ) {
+    val modern = isModern
     val colors = MaterialTheme.colorScheme
     val connectionId = state.activeConnection?.id
     val wantsPreview = connectionId != null && previewKind(entry) != PreviewKind.NONE
@@ -200,10 +321,16 @@ fun EntryPreview(
         if (wantsPreview && value == null) value = state.thumbnails.load(connectionId!!, entry)
     }
 
+    val background = when {
+        // Modern: a plain blue folder symbol, like a file manager; on a tile it sits on a light card.
+        modern && entry.isDirectory -> if (tile) colors.surfaceContainerHighest else Color.Transparent
+        entry.isDirectory -> colors.primaryContainer
+        else -> colors.surfaceVariant
+    }
     Box(
         (if (size != null) modifier.size(size) else modifier)
-            .clip(RoundedCornerShape(10.dp))
-            .background(if (entry.isDirectory) colors.primaryContainer else colors.surfaceVariant),
+            .clip(RoundedCornerShape(if (modern) 8.dp else 10.dp))
+            .background(background),
         contentAlignment = Alignment.Center,
     ) {
         val image = bitmap
@@ -213,7 +340,11 @@ fun EntryPreview(
             Icon(
                 iconFor(entry),
                 contentDescription = null,
-                tint = if (entry.isDirectory) colors.onPrimaryContainer else colors.onSurfaceVariant,
+                tint = when {
+                    modern && entry.isDirectory -> colors.primary
+                    entry.isDirectory -> colors.onPrimaryContainer
+                    else -> colors.onSurfaceVariant
+                },
                 modifier = Modifier.size(iconSize),
             )
         }
@@ -225,11 +356,23 @@ fun EntryPreview(
 fun UploadButton(onPickMedia: () -> Unit, onPickFiles: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     Box {
-        ExtendedFloatingActionButton(
-            onClick = { menu = true },
-            icon = { Icon(Icons.Filled.Upload, null) },
-            text = { Text("Hochladen") },
-        )
+        if (isModern) {
+            ExtendedFloatingActionButton(
+                onClick = { menu = true },
+                icon = { Icon(Icons.Filled.Upload, null) },
+                text = { Text("Hochladen") },
+                shape = CircleShape,
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
+                elevation = FloatingActionButtonDefaults.elevation(2.dp, 2.dp, 2.dp, 2.dp),
+            )
+        } else {
+            ExtendedFloatingActionButton(
+                onClick = { menu = true },
+                icon = { Icon(Icons.Filled.Upload, null) },
+                text = { Text("Hochladen") },
+            )
+        }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
             DropdownMenuItem(
                 text = { Text("Fotos & Videos") },

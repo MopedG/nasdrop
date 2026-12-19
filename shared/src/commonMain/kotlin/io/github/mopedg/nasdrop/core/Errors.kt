@@ -36,12 +36,14 @@ fun Throwable.toUserMessage(): String = when (this) {
     }
     is SecurityException -> "Kein Zugriff mehr auf die Datei. Bitte wähle oder teile sie noch einmal."
     is java.io.FileNotFoundException -> "Die Datei wurde nicht gefunden – wurde sie gelöscht oder verschoben?"
-    else -> message ?: this::class.simpleName ?: "Unbekannter Fehler"
+    // Unexpected: keep the technical text, it is what helps when the user reports the problem.
+    else -> "Unerwarteter Fehler (${this::class.simpleName ?: "?"}${message?.let { ": $it" } ?: ""})."
 }
 
 /** True if retrying (possibly on a fresh connection) has a chance to succeed. */
 fun Throwable.isTransient(): Boolean = when (this) {
-    is UntrustedCertificateException, is LoginFailedException, is DeleteFailedException -> false
+    is UntrustedCertificateException, is LoginFailedException -> false
+    is DeleteFailedException -> (cause as? RemoteException)?.permanent == false
     is RemoteException -> !permanent
     is UnknownHostException -> true // mobile network may come back
     is java.io.FileNotFoundException -> false
