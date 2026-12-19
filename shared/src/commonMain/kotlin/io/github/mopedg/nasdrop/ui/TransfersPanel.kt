@@ -39,6 +39,8 @@ import io.github.mopedg.nasdrop.core.Transfer
 import io.github.mopedg.nasdrop.core.TransferKind
 import io.github.mopedg.nasdrop.core.TransferManager
 import io.github.mopedg.nasdrop.core.TransferStatus
+import io.github.mopedg.nasdrop.core.countsFiles
+import androidx.compose.material.icons.filled.Image
 
 @Composable
 fun TransfersPanel(manager: TransferManager, modifier: Modifier = Modifier) {
@@ -49,7 +51,7 @@ fun TransfersPanel(manager: TransferManager, modifier: Modifier = Modifier) {
     val active = items.filter { it.status.isActive }
     val failed = items.count { it.status == TransferStatus.FAILED }
     // Deletes count files, not bytes: they don't take part in the overall bar.
-    val withBytes = active.filter { it.kind != TransferKind.DELETE }
+    val withBytes = active.filter { !it.kind.countsFiles }
     val activeTotal = withBytes.sumOf { it.totalBytes.coerceAtLeast(0) }
     val activeDone = withBytes.sumOf { it.doneBytes }
 
@@ -103,11 +105,13 @@ private fun TransferRow(t: Transfer, manager: TransferManager) {
             when (t.kind) {
                 TransferKind.UPLOAD -> Icons.Filled.Upload
                 TransferKind.DELETE -> Icons.Filled.Delete
+                TransferKind.PREVIEWS -> Icons.Filled.Image
                 else -> Icons.Filled.Download
             },
             contentDescription = when (t.kind) {
                 TransferKind.UPLOAD -> "Hochladen"
                 TransferKind.DELETE -> "Löschen"
+                TransferKind.PREVIEWS -> "Vorschauen laden"
                 else -> "Herunterladen"
             },
             tint = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -117,7 +121,9 @@ private fun TransferRow(t: Transfer, manager: TransferManager) {
             Text(t.name, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
             val status = when (t.status) {
                 TransferStatus.QUEUED -> if (t.kind == TransferKind.DELETE) "Wartet auf Löschen …" else "Wartet …"
-                TransferStatus.RUNNING -> if (t.kind == TransferKind.DELETE) {
+                TransferStatus.RUNNING -> if (t.kind == TransferKind.PREVIEWS) {
+                    if (t.totalBytes < 0) "Sucht Bilder und PDFs …" else "Vorschauen: ${t.doneBytes} von ${t.totalBytes}"
+                } else if (t.kind == TransferKind.DELETE) {
                     if (t.isDirectory) "Wird gelöscht … ${t.filesDeleted} ${if (t.filesDeleted == 1) "Datei" else "Dateien"}" else "Wird gelöscht …"
                 } else {
                     buildString {
@@ -130,6 +136,7 @@ private fun TransferRow(t: Transfer, manager: TransferManager) {
                     TransferKind.UPLOAD -> "Hochgeladen"
                     TransferKind.DOWNLOAD -> "Heruntergeladen"
                     TransferKind.OPEN -> "Geöffnet"
+                    TransferKind.PREVIEWS -> "${t.totalBytes.coerceAtLeast(0)} Vorschauen geladen"
                     TransferKind.DELETE ->
                         if (t.isDirectory) "Gelöscht (${t.filesDeleted} ${if (t.filesDeleted == 1) "Datei" else "Dateien"})" else "Gelöscht"
                 }

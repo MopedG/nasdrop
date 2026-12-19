@@ -65,6 +65,7 @@ import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.SelectAll
+import androidx.compose.material.icons.filled.Image
 import io.github.mopedg.nasdrop.core.TransferKind
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -116,6 +117,7 @@ fun BrowserScreen(
                     onMove = { toMove = selected },
                     onDelete = { toDelete = selected },
                     onRename = { toRename = selected.single(); state.clearSelection() },
+                    onLoadPreviews = { state.loadPreviews(selected) },
                 )
             } else TopAppBar(
                 colors = if (modern) {
@@ -158,6 +160,11 @@ fun BrowserScreen(
                             Icon(Icons.Filled.MoreVert, contentDescription = "Mehr")
                         }
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("Vorschauen für diesen Ordner laden") },
+                                leadingIcon = { Icon(Icons.Filled.Image, null) },
+                                onClick = { menu = false; state.loadPreviewsHere() },
+                            )
                             DropdownMenuItem(
                                 text = { Text("Sichtbare Ordner auswählen") },
                                 leadingIcon = { Icon(Icons.Filled.FolderOpen, null) },
@@ -276,6 +283,7 @@ fun BrowserScreen(
                             onRename = { toRename = it },
                             onMove = { toMove = listOf(it) },
                             onDelete = { toDelete = listOf(it) },
+                            onLoadPreviews = { state.loadPreviews(listOf(it)) },
                             canEdit = { !state.isProtected(it) },
                             isBeingDeleted = isBeingDeleted,
                             selection = state.selection,
@@ -527,6 +535,7 @@ private fun SelectionBar(
     onMove: () -> Unit,
     onDelete: () -> Unit,
     onRename: () -> Unit,
+    onLoadPreviews: () -> Unit,
 ) {
     val modern = isModern
     TopAppBar(
@@ -554,6 +563,11 @@ private fun SelectionBar(
                         text = { Text("Alle auswählen") },
                         leadingIcon = { Icon(Icons.Filled.SelectAll, null) },
                         onClick = { menu = false; onSelectAll() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Vorschauen laden") },
+                        leadingIcon = { Icon(Icons.Filled.Image, null) },
+                        onClick = { menu = false; onLoadPreviews() },
                     )
                     if (selected.size == 1) {
                         DropdownMenuItem(

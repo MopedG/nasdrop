@@ -3,6 +3,7 @@ package io.github.mopedg.nasdrop.android
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
@@ -40,20 +41,39 @@ class AndroidServices(private val context: Context) : PlatformServices {
     override fun openLocalFile(file: File, displayName: String) {
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
         val mime = mimeTypeOf(displayName)
+        // No createChooser: that dialog never offers "Immer", so the user would have to pick an app
+        // every time. The plain intent opens the default app, or asks once with "Nur diesmal/Immer".
         val view = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, mime)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        val chooser = Intent.createChooser(view, displayName).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if ((mime.startsWith("image/") || mime.startsWith("video/")) && !hasDefaultApp(view)) {
+            galleryPackage(view)?.let { view.setPackage(it) }
         }
         ContextCompat.getMainExecutor(context).execute {
             try {
-                context.startActivity(chooser)
+                context.startActivity(view)
             } catch (_: Exception) {
                 Toast.makeText(context, "Keine App zum Öffnen von „$displayName“ gefunden.", Toast.LENGTH_LONG).show()
             }
         }
+    }
+
+    /** True if the user already picked an app with "Immer" for this kind of file. */
+    private fun hasDefaultApp(view: Intent): Boolean {
+        val resolved = context.packageManager.resolveActivity(view, PackageManager.MATCH_DEFAULT_ONLY) ?: return false
+        // Without a default the system's "open with" dialog (package "android") is returned.
+        return resolved.activityInfo.packageName != "android"
+    }
+
+    /** The phone's own gallery app, if it can show this file. */
+    private fun galleryPackage(view: Intent): String? {
+        val pm = context.packageManager
+        val gallery = Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_GALLERY)
+        val pkg = pm.resolveActivity(gallery, 0)?.activityInfo?.packageName ?: return null
+        if (pkg == "android") return null
+        val canShow = pm.queryIntentActivities(Intent(view).setPackage(pkg), 0).isNotEmpty()
+        return if (canShow) pkg else null
     }
 
     override fun onTransfersActiveChanged(active: Boolean) {

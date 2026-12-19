@@ -354,6 +354,51 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
         }
     }
 
+    /**
+     * Loads and stores the previews of all pictures and PDFs in [items] (folders with everything in
+     * them) as a background job, so browsing there later shows them right away.
+     */
+    fun loadPreviews(items: List<RemoteEntry>) {
+        val connection = activeConnection ?: return
+        val list = items.filter { it.isDirectory || previewKind(it) != PreviewKind.NONE }
+        clearSelection()
+        if (list.isEmpty()) {
+            _messages.tryEmit("Dafür gibt es keine Vorschauen.")
+            return
+        }
+        val name = if (list.size == 1) list[0].name else "${list.size} Elemente"
+        val queued = transfers.enqueueJob(connection.id, TransferKind.PREVIEWS, name, list.joinToString("|") { it.path }) { session, report ->
+            val files = ArrayList<RemoteEntry>()
+            fun walk(dir: String) {
+                for (e in session.list(dir)) {
+                    if (e.isDirectory) walk(e.path) else if (previewKind(e) != PreviewKind.NONE) files += e
+                }
+                report(0, -1)
+            }
+            for (e in list) if (e.isDirectory) walk(e.path) else files += e
+            report(0, files.size.toLong())
+            files.forEachIndexed { i, file ->
+                thumbnails.prefetch(session, connection.id, file)
+                report(i + 1L, files.size.toLong())
+            }
+            thumbnails.refreshVisible()
+            if (files.isEmpty()) "In „$name“ gibt es keine Bilder oder PDFs." else "Vorschauen für „$name“ geladen (${files.size})"
+        }
+        _messages.tryEmit(
+            if (queued) "Vorschauen werden geladen – unterwegs am besten im WLAN." else "Vorschauen für „$name“ werden schon geladen.",
+        )
+    }
+
+    /** [loadPreviews] for the open folder (on the start screen: all picked folders). */
+    fun loadPreviewsHere() {
+        if (folderScope.isVirtualRoot(currentPath)) {
+            loadPreviews(entries)
+        } else {
+            val name = folderScope.crumbs(currentPath).lastOrNull()?.first ?: RemotePath.name(currentPath).ifEmpty { "/" }
+            loadPreviews(listOf(RemoteEntry(name, currentPath, isDirectory = true, size = -1, modifiedMillis = null)))
+        }
+    }
+
     // ---------- Selection ----------
 
     val selectedEntries: List<RemoteEntry> get() = entries.filter { it.path in selection }
@@ -369,14 +414,6 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
 
     fun clearSelection() {
         selection = emptySet()
-    }
-
-    /** Folders shown when choosing where to move something: the visible folders and their subfolders. */
-    suspend fun listMoveTargets(path: String): List<RemoteEntry> {
-        val scopeNow = folderScope
-        if (scopeNow.isVirtualRoot(path)) return scopeNow.virtualEntries()
-        val c = client ?: throw IllegalStateException("Nicht verbunden")
-        return c.list(path).filter { it.isDirectory }
     }
 
     /**

@@ -1,10 +1,14 @@
 package io.github.mopedg.nasdrop.ui
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
 import io.github.mopedg.nasdrop.core.Exif
 import io.github.mopedg.nasdrop.core.FtpsSession
 import io.github.mopedg.nasdrop.core.NasConnection
 import io.github.mopedg.nasdrop.core.RemoteEntry
+import io.github.mopedg.nasdrop.core.RemoteException
 import io.github.mopedg.nasdrop.core.TransferManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -52,6 +56,11 @@ class ThumbnailLoader(
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ImageBitmap>?) = size > MEMORY_ENTRIES
     }
 
+    /** Grows when previews were stored in the background, so visible tiles look again. */
+    var generation by mutableIntStateOf(0)
+        private set
+    private var lastBump = 0L
+
     /** Failed this session (e.g. network); not retried until the app restarts. */
     private val failed = HashSet<String>()
 
@@ -69,7 +78,7 @@ class ThumbnailLoader(
                 fromDisk(key)?.let { return@withLock it }
                 if (synchronized(failed) { key in failed }) return@withLock null
                 val bytes = try {
-                    fetch(connectionId, entry)
+                    fetch(connectionId, entry) { session(it) }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -90,6 +99,46 @@ class ThumbnailLoader(
 
     suspend fun close() = withContext(Dispatchers.IO) { mutex.withLock { closeSession() } }
 
+    /** Whether a preview (or the knowledge that there is none) is already stored. */
+    fun isStored(connectionId: String, entry: RemoteEntry): Boolean {
+        val key = key(connectionId, entry)
+        return File(dir, "$key.jpg").exists() || File(dir, "$key.none").exists()
+    }
+
+    /**
+     * Creates and stores the preview of [entry] using [session] (a background job's connection).
+     * Blocking. Connection problems are thrown so the job can retry; a file the server refuses or
+     * that can't be decoded is skipped.
+     */
+    fun prefetch(session: FtpsSession, connectionId: String, entry: RemoteEntry) {
+        if (previewKind(entry) == PreviewKind.NONE || isStored(connectionId, entry)) return
+        val key = key(connectionId, entry)
+        val bytes = try {
+            fetch(connectionId, entry) { session }
+        } catch (e: RemoteException) {
+            return
+        }
+        dir.mkdirs()
+        if (bytes == null) {
+            File(dir, "$key.none").createNewFile()
+        } else {
+            val tmp = File(dir, "$key.jpg.tmp")
+            tmp.writeBytes(bytes)
+            tmp.renameTo(File(dir, "$key.jpg"))
+        }
+        synchronized(failed) { failed -= key }
+        val now = System.currentTimeMillis()
+        if (now - lastBump > 1000) {
+            lastBump = now
+            generation++
+        }
+    }
+
+    /** Lets visible tiles pick up what a background job stored last. */
+    fun refreshVisible() {
+        generation++
+    }
+
     private fun fromDisk(key: String): ImageBitmap? {
         val file = File(dir, "$key.jpg")
         if (!file.exists()) return null
@@ -102,16 +151,16 @@ class ThumbnailLoader(
         return bitmap
     }
 
-    private fun fetch(connectionId: String, entry: RemoteEntry): ByteArray? {
+    private fun fetch(connectionId: String, entry: RemoteEntry, session: (NasConnection) -> FtpsSession): ByteArray? {
         val connection = connectionFor(connectionId) ?: return null
         return when (previewKind(entry)) {
             PreviewKind.JPEG -> {
                 val head = session(connection).readHead(entry.path, HEAD_BYTES)
                 val exif = Exif.parse(head)
                 exif.thumbnail?.let { makeThumbnail(it, exif.orientation, MAX_SIZE) }
-                    ?: wholeImage(connection, entry, head)?.let { makeThumbnail(it, Exif.parse(it).orientation, MAX_SIZE) }
+                    ?: wholeImage(session(connection), entry, head)?.let { makeThumbnail(it, Exif.parse(it).orientation, MAX_SIZE) }
             }
-            PreviewKind.IMAGE -> wholeImage(connection, entry, null)?.let { makeThumbnail(it, Exif.ORIENTATION_NORMAL, MAX_SIZE) }
+            PreviewKind.IMAGE -> wholeImage(session(connection), entry, null)?.let { makeThumbnail(it, Exif.ORIENTATION_NORMAL, MAX_SIZE) }
             PreviewKind.PDF -> {
                 if (entry.size !in 1..PDF_LIMIT) return null
                 val file = transfers.openCacheFile(connectionId, entry)
@@ -130,10 +179,10 @@ class ThumbnailLoader(
     }
 
     /** The whole file if it is small enough; [head] is reused when it already holds everything. */
-    private fun wholeImage(connection: NasConnection, entry: RemoteEntry, head: ByteArray?): ByteArray? {
+    private fun wholeImage(session: FtpsSession, entry: RemoteEntry, head: ByteArray?): ByteArray? {
         if (entry.size !in 1..FULL_IMAGE_LIMIT) return null
         if (head != null && head.size.toLong() >= entry.size) return head
-        return session(connection).readHead(entry.path, entry.size.toInt() + 1)
+        return session.readHead(entry.path, entry.size.toInt() + 1)
     }
 
     private fun session(connection: NasConnection): FtpsSession {

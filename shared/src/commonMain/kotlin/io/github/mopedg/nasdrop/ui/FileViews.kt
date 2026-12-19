@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.offset
@@ -78,6 +79,7 @@ class EntryActions(
     val onRename: (RemoteEntry) -> Unit,
     val onMove: (RemoteEntry) -> Unit,
     val onDelete: (RemoteEntry) -> Unit,
+    val onLoadPreviews: (RemoteEntry) -> Unit = {},
     val canEdit: (RemoteEntry) -> Boolean,
     /** Queued or running delete: shown dimmed and can't be used any more. */
     val isBeingDeleted: (RemoteEntry) -> Boolean = { false },
@@ -92,7 +94,7 @@ class EntryActions(
     fun canSelect(entry: RemoteEntry) = canEdit(entry) && !isBeingDeleted(entry)
 
     /** A picked folder on the start screen has nothing to offer (no rename/delete, no download). */
-    fun hasMenu(entry: RemoteEntry) = (!entry.isDirectory || canEdit(entry)) && !isBeingDeleted(entry) && !selecting
+    fun hasMenu(entry: RemoteEntry) = !isBeingDeleted(entry) && !selecting
 
     fun click(entry: RemoteEntry) {
         if (selecting) {
@@ -349,6 +351,13 @@ private fun EntryMenu(expanded: Boolean, onDismiss: () -> Unit, entry: RemoteEnt
                 onClick = { onDismiss(); actions.onDownload(entry) },
             )
         }
+        if (entry.isDirectory) {
+            DropdownMenuItem(
+                text = { Text("Vorschauen laden") },
+                leadingIcon = { Icon(Icons.Filled.Image, null) },
+                onClick = { onDismiss(); actions.onLoadPreviews(entry) },
+            )
+        }
         if (actions.canEdit(entry)) {
             DropdownMenuItem(
                 text = { Text("Umbenennen") },
@@ -396,6 +405,7 @@ fun EntryPreview(
         initialValue = if (wantsPreview) state.thumbnails.cached(connectionId!!, entry) else null,
         connectionId,
         entry,
+        state.thumbnails.generation,
     ) {
         if (wantsPreview && value == null) value = state.thumbnails.load(connectionId!!, entry)
     }

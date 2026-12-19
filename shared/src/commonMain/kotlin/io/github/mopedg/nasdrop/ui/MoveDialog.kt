@@ -42,7 +42,10 @@ import io.github.mopedg.nasdrop.core.RemotePath
 import io.github.mopedg.nasdrop.core.toUserMessage
 import kotlinx.coroutines.CancellationException
 
-/** Pick the folder [items] (all from one folder) should be moved to, by browsing the visible folders. */
+/**
+ * Pick the folder [items] (all from one folder) should be moved to. Browses the whole drive, not only
+ * the visible folders, so things can also be moved up to the top level of the drive.
+ */
 @Composable
 fun MoveDialog(state: AppState, items: List<RemoteEntry>, start: String, onMove: (String) -> Unit, onDismiss: () -> Unit) {
     val entry = items.first()
@@ -54,7 +57,7 @@ fun MoveDialog(state: AppState, items: List<RemoteEntry>, start: String, onMove:
         list = null
         error = null
         try {
-            list = state.listMoveTargets(path)
+            list = state.listAllFolders(path)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -63,8 +66,11 @@ fun MoveDialog(state: AppState, items: List<RemoteEntry>, start: String, onMove:
     }
     val from = RemotePath.parent(entry.path) ?: "/"
     val inside = items.any { it.isDirectory && (path == it.path || path.startsWith(it.path.trimEnd('/') + "/")) }
-    val canMoveHere = !folders.isVirtualRoot(path) && path != from && !inside
-    val title = folders.crumbs(path).lastOrNull()?.first ?: "Übersicht"
+    // "/" on the FritzBox only lists the drives; nothing can be stored there.
+    val isTop = path == "/"
+    val canMoveHere = !isTop && path != from && !inside
+    val title = if (isTop) "Alle Laufwerke" else RemotePath.name(path)
+    val outsideVisible = !isTop && !folders.contains(path)
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -78,7 +84,7 @@ fun MoveDialog(state: AppState, items: List<RemoteEntry>, start: String, onMove:
         text = {
             Column {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    val parent = folders.parent(path)
+                    val parent = RemotePath.parent(path)
                     IconButton(onClick = { parent?.let { path = it } }, enabled = parent != null) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Übergeordneter Ordner")
                     }
@@ -119,9 +125,11 @@ fun MoveDialog(state: AppState, items: List<RemoteEntry>, start: String, onMove:
                 Spacer(Modifier.height(4.dp))
                 Text(
                     when {
-                        folders.isVirtualRoot(path) -> "Öffne den Zielordner."
+                        isTop -> "Öffne die Festplatte oder einen Ordner darin."
                         path == from -> if (items.size == 1) "„${entry.name}“ liegt schon hier." else "Die liegen schon hier."
                         inside -> "Ein Ordner kann nicht in sich selbst verschoben werden."
+                        outsideVisible -> "Ziel: $path\nDieser Ordner gehört nicht zu deinen sichtbaren Ordnern – " +
+                            "danach siehst du es in der App nicht mehr (änderbar unter ⋮ → Sichtbare Ordner auswählen)."
                         else -> "Ziel: $path"
                     },
                     style = MaterialTheme.typography.bodySmall,
@@ -129,7 +137,11 @@ fun MoveDialog(state: AppState, items: List<RemoteEntry>, start: String, onMove:
                 )
             }
         },
-        confirmButton = { Button(onClick = { onMove(path) }, enabled = canMoveHere) { Text("Hierher verschieben") } },
+        confirmButton = {
+            Button(onClick = { onMove(path) }, enabled = canMoveHere) {
+                Text(if (canMoveHere) "Nach „$title“ verschieben" else "Hierher verschieben", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Abbrechen") } },
     )
 }

@@ -23,7 +23,13 @@ enum class TransferKind {
 
     /** Deleting a file or a whole folder. [Transfer.doneBytes] counts deleted files, there are no bytes. */
     DELETE,
+
+    /** Loading preview pictures of a folder ahead of time. Done/total count files, not bytes. */
+    PREVIEWS,
 }
+
+/** Kinds whose done/total are counts of files instead of bytes. */
+val TransferKind.countsFiles: Boolean get() = this == TransferKind.DELETE || this == TransferKind.PREVIEWS
 
 enum class TransferStatus {
     QUEUED, RUNNING, WAITING_RETRY, DONE, FAILED, CANCELLED;
@@ -82,6 +88,9 @@ class TransferManager(
 
         class Download(val remotePath: String, val target: DownloadTarget) : Spec
         class Open(val remotePath: String, val file: File, val modifiedMillis: Long?) : Spec
+        /** Work defined by the caller; must be safe to run again after an interruption. */
+        class Job(val work: (FtpsSession, report: (done: Long, total: Long) -> Unit) -> String?) : Spec
+
         class Delete(val remotePath: String, val isDirectory: Boolean) : Spec {
             /** Files deleted by earlier attempts. */
             @Volatile
@@ -102,11 +111,13 @@ class TransferManager(
     private val uploadQueue = Channel<Long>(Channel.UNLIMITED)
     private val downloadQueue = Channel<Long>(Channel.UNLIMITED)
     private val deleteQueue = Channel<Long>(Channel.UNLIMITED)
+    private val jobQueue = Channel<Long>(Channel.UNLIMITED)
 
     init {
         scope.launch(Dispatchers.IO) { worker(uploadQueue) }
         scope.launch(Dispatchers.IO) { worker(downloadQueue) }
         scope.launch(Dispatchers.IO) { worker(deleteQueue) }
+        scope.launch(Dispatchers.IO) { worker(jobQueue) }
         scope.launch { hasActive.collect { services.onTransfersActiveChanged(it) } }
     }
 
@@ -142,6 +153,30 @@ class TransferManager(
             ),
             Spec.Delete(entry.path, entry.isDirectory),
             deleteQueue,
+        )
+        return true
+    }
+
+    /**
+     * Queues background work of [kind] (e.g. loading previews) on its own connection. [work] reports
+     * progress and returns a message for the user, or null. Returns false if a job for [remotePath]
+     * is already queued.
+     */
+    fun enqueueJob(
+        connectionId: String,
+        kind: TransferKind,
+        name: String,
+        remotePath: String,
+        work: (FtpsSession, report: (done: Long, total: Long) -> Unit) -> String?,
+    ): Boolean {
+        val already = _items.value.any {
+            it.kind == kind && it.status.isActive && it.connectionId == connectionId && it.remotePath == remotePath
+        }
+        if (already) return false
+        add(
+            Transfer(ids.getAndIncrement(), kind, connectionId, name, remotePath, totalBytes = -1, isDirectory = true),
+            Spec.Job(work),
+            jobQueue,
         )
         return true
     }
@@ -189,6 +224,7 @@ class TransferManager(
         when (t.kind) {
             TransferKind.UPLOAD -> uploadQueue
             TransferKind.DELETE -> deleteQueue
+            TransferKind.PREVIEWS -> jobQueue
             else -> downloadQueue
         }.trySend(id)
     }
@@ -297,6 +333,18 @@ class TransferManager(
                 notify("„${t.name}“ gespeichert in ${spec.target.description}")
             }
             is Spec.Delete -> delete(session, t, spec, progress)
+            is Spec.Job -> {
+                var last = 0L
+                val message = spec.work(session) { done, total ->
+                    if (t.id in cancelled) throw TransferCancelled()
+                    val now = System.currentTimeMillis()
+                    if (now - last > 250 || done >= total) {
+                        last = now
+                        update(t.id) { it.copy(doneBytes = done, totalBytes = total) }
+                    }
+                }
+                message?.let(notify)
+            }
             is Spec.Open -> {
                 spec.file.parentFile?.mkdirs()
                 val tmp = File(spec.file.path + ".part")
@@ -387,7 +435,7 @@ class TransferManager(
             is Spec.Download -> runCatching { spec.target.abort() }
             is Spec.Open -> runCatching { File(spec.file.path + ".part").delete() }
             is Spec.Upload -> Unit // the hidden part file stays; a retry can continue from it
-            is Spec.Delete -> Unit
+            is Spec.Delete, is Spec.Job -> Unit
         }
     }
 

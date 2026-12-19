@@ -15,6 +15,7 @@ import androidx.core.content.ContextCompat
 import io.github.mopedg.nasdrop.core.Transfer
 import io.github.mopedg.nasdrop.core.TransferKind
 import io.github.mopedg.nasdrop.core.TransferStatus
+import io.github.mopedg.nasdrop.core.countsFiles
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
@@ -111,7 +112,8 @@ class TransferService : Service() {
             return builder.setContentTitle("NasDrop arbeitet im Hintergrund").build()
         }
         val active = items.filter { it.status.isActive }
-        val withBytes = active.filter { it.kind != TransferKind.DELETE }
+        val withBytes = active.filter { !it.kind.countsFiles }
+        val previews = active.filter { it.kind == TransferKind.PREVIEWS }
         val total = withBytes.sumOf { it.totalBytes.coerceAtLeast(0) }
         val done = withBytes.sumOf { it.doneBytes }
         val uploads = active.count { it.kind == TransferKind.UPLOAD }
@@ -120,6 +122,7 @@ class TransferService : Service() {
             active.isEmpty() -> "Startet …"
             uploads == active.size -> if (uploads == 1) "Lade 1 Datei hoch" else "Lade $uploads Dateien hoch"
             deletes.size == active.size -> if (deletes.size == 1) "Lösche „${deletes[0].name}“" else "${deletes.size} Löschvorgänge"
+            previews.size == active.size -> "Lade Vorschauen"
             uploads == 0 && deletes.isEmpty() ->
                 if (active.size == 1) "Lade 1 Datei herunter" else "Lade ${active.size} Dateien herunter"
             else -> "${active.size} Aufgaben"
@@ -129,7 +132,11 @@ class TransferService : Service() {
         val text = when {
             retrying != null && running.isEmpty() -> "Verbindung unterbrochen – versuche es gleich erneut"
             running.isNotEmpty() -> running.joinToString(" · ") { t ->
-                if (t.kind == TransferKind.DELETE && t.isDirectory) "${t.name}: ${t.filesDeleted} gelöscht" else t.name
+                when {
+                    t.kind == TransferKind.DELETE && t.isDirectory -> "${t.name}: ${t.filesDeleted} gelöscht"
+                    t.kind == TransferKind.PREVIEWS && t.totalBytes > 0 -> "${t.name}: ${t.doneBytes} von ${t.totalBytes}"
+                    else -> t.name
+                }
             }
             else -> "Wartet …"
         }
@@ -137,7 +144,14 @@ class TransferService : Service() {
         return builder
             .setContentTitle(title)
             .setContentText(text)
-            .setProgress(100, percent, total <= 0 || withBytes.size != active.size)
+            .let {
+                val p = previews.singleOrNull()
+                if (p != null && previews.size == active.size && p.totalBytes > 0) {
+                    it.setProgress(p.totalBytes.toInt(), p.doneBytes.toInt(), false)
+                } else {
+                    it.setProgress(100, percent, total <= 0 || withBytes.size != active.size)
+                }
+            }
             .build()
     }
 
