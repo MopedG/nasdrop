@@ -12,6 +12,10 @@ import java.time.Duration
 
 class LoginFailedException(message: String) : IOException(message)
 
+/** Deleting a folder stopped at [path]; tells the user which item could not be removed. */
+class DeleteFailedException(val path: String, val isDirectory: Boolean, cause: RemoteException) :
+    IOException("Could not delete $path: ${cause.message}", cause)
+
 /** The server answered with an FTP error code. 5xx codes are permanent, 4xx may be retried. */
 class RemoteException(val code: Int, message: String) : IOException(message) {
     val permanent: Boolean get() = code >= 500
@@ -20,24 +24,28 @@ class RemoteException(val code: Int, message: String) : IOException(message) {
 /**
  * One logged-in FTPS (explicit TLS) connection. Not thread safe: use from one thread at a time.
  */
-class FtpsSession private constructor(private val ftp: FTPSClient) : Closeable {
+class FtpsSession private constructor(private val ftp: FTPSClient, useMlsd: Boolean) : Closeable {
 
-    private val supportsMlsd = runCatching { ftp.hasFeature("MLST") }.getOrDefault(false)
+    private val supportsMlsd = useMlsd && runCatching { ftp.hasFeature("MLST") }.getOrDefault(false)
 
-    /** @param includePartFiles also return unfinished NasDrop uploads (needed to empty a folder). */
-    fun list(path: String, includePartFiles: Boolean = false): List<RemoteEntry> {
+    /** null = not tried yet; whether the server understands "LIST -a" (show hidden files). */
+    private var listHiddenWorks: Boolean? = null
+
+    /**
+     * @param includeHidden also return hidden files (names starting with "."), e.g. ".nomedia" or
+     *   unfinished NasDrop uploads. Needed to empty a folder before deleting it.
+     */
+    fun list(path: String, includeHidden: Boolean = false): List<RemoteEntry> {
         val files: Array<FTPFile> = if (supportsMlsd) {
-            ftp.mlistDir(path)
+            ftp.mlistDir(path).also { if (!FTPReply.isPositiveCompletion(ftp.replyCode)) throw remoteError() }
         } else {
-            if (!ftp.changeWorkingDirectory(path)) throw remoteError()
-            ftp.listFiles()
+            listWithLegacyList(path)
         }
-        if (!FTPReply.isPositiveCompletion(ftp.replyCode)) throw remoteError()
         return files.asSequence()
             .filterNotNull()
             .map { it to it.name.substringAfterLast('/') }
             .filter { (_, name) -> name.isNotEmpty() && name != "." && name != ".." }
-            .filterNot { (_, name) -> !includePartFiles && name.endsWith(PART_SUFFIX) }
+            .filter { (_, name) -> includeHidden || !name.startsWith(".") }
             .map { (f, name) ->
                 RemoteEntry(
                     name = name,
@@ -52,6 +60,72 @@ class FtpsSession private constructor(private val ftp: FTPSClient) : Closeable {
                     .thenBy(String.CASE_INSENSITIVE_ORDER) { it.name },
             )
             .toList()
+    }
+
+    /**
+     * Plain "LIST" hides dot files on many servers, and a folder that still contains them can't be
+     * removed. Try "LIST -a" first; some servers read "-a" as a file name and answer with an error or
+     * an empty list, so fall back to plain "LIST" then.
+     */
+    private fun listWithLegacyList(path: String): Array<FTPFile> {
+        if (!ftp.changeWorkingDirectory(path)) throw remoteError()
+        if (listHiddenWorks != false) {
+            ftp.setListHiddenFiles(true)
+            val withHidden = ftp.listFiles()
+            val ok = FTPReply.isPositiveCompletion(ftp.replyCode)
+            ftp.setListHiddenFiles(false)
+            if (ok && (withHidden.isNotEmpty() || listHiddenWorks == true)) {
+                listHiddenWorks = true
+                return withHidden
+            }
+            if (ok) {
+                // Empty answer: either the folder is empty or "-a" isn't understood. Plain LIST tells.
+                val plain = ftp.listFiles()
+                if (!FTPReply.isPositiveCompletion(ftp.replyCode)) throw remoteError()
+                if (plain.isNotEmpty()) listHiddenWorks = false
+                return plain
+            }
+            listHiddenWorks = false
+        }
+        val plain = ftp.listFiles()
+        if (!FTPReply.isPositiveCompletion(ftp.replyCode)) throw remoteError()
+        return plain
+    }
+
+    /**
+     * Reads at most [maxBytes] from the start of a file and stops the transfer, e.g. to get the
+     * preview picture that phone cameras embed at the start of every JPEG.
+     */
+    fun readHead(remotePath: String, maxBytes: Int): ByteArray {
+        ftp.restartOffset = 0
+        // A small receive window keeps the server from pushing megabytes we will throw away
+        // (matters on mobile data). Only for this transfer.
+        ftp.setReceieveDataSocketBufferSize(minOf(maxBytes, 64 * 1024))
+        val input = try {
+            ftp.retrieveFileStream(remotePath) ?: throw remoteError()
+        } finally {
+            ftp.setReceieveDataSocketBufferSize(-1)
+        }
+        val out = java.io.ByteArrayOutputStream(minOf(maxBytes, 256 * 1024))
+        var reachedEnd = false
+        try {
+            val buffer = ByteArray(16 * 1024)
+            while (out.size() < maxBytes) {
+                val n = input.read(buffer, 0, minOf(buffer.size, maxBytes - out.size()))
+                if (n < 0) {
+                    reachedEnd = true
+                    break
+                }
+                out.write(buffer, 0, n)
+            }
+        } finally {
+            runCatching { input.close() }
+        }
+        // Stopping early makes the server answer "426 transfer aborted" (or 226 if it had already sent
+        // everything). Either way exactly one reply has to be read to keep the connection in sync.
+        val ok = ftp.completePendingCommand()
+        if (!ok && reachedEnd) throw remoteError()
+        return out.toByteArray()
     }
 
     fun sizeOrNull(path: String): Long? {
@@ -73,15 +147,28 @@ class FtpsSession private constructor(private val ftp: FTPSClient) : Closeable {
     fun deleteRecursively(path: String, onDeleted: (Int) -> Unit = {}): Int {
         var count = 0
         fun walk(dir: String) {
-            for (entry in list(dir, includePartFiles = true)) {
+            val content = try {
+                list(dir, includeHidden = true)
+            } catch (e: RemoteException) {
+                throw DeleteFailedException(dir, isDirectory = true, cause = e)
+            }
+            for (entry in content) {
                 if (entry.isDirectory) {
                     walk(entry.path)
                 } else {
-                    delete(entry.path, isDirectory = false)
+                    try {
+                        delete(entry.path, isDirectory = false)
+                    } catch (e: RemoteException) {
+                        throw DeleteFailedException(entry.path, isDirectory = false, cause = e)
+                    }
                     onDeleted(++count)
                 }
             }
-            delete(dir, isDirectory = true)
+            try {
+                delete(dir, isDirectory = true)
+            } catch (e: RemoteException) {
+                throw DeleteFailedException(dir, isDirectory = true, cause = e)
+            }
         }
         walk(path)
         return count
@@ -138,7 +225,8 @@ class FtpsSession private constructor(private val ftp: FTPSClient) : Closeable {
         private const val BUFFER_SIZE = 128 * 1024
 
         /** Connects, does the TLS handshake and logs in. Blocking. */
-        fun open(connection: NasConnection): FtpsSession {
+        /** @param useMlsd false forces the old LIST command (for tests; servers without MLSD use it anyway). */
+        fun open(connection: NasConnection, useMlsd: Boolean = true): FtpsSession {
             val trust = PinningTrustManager(connection.host, connection.pinnedCertSha256)
             val ftp = FTPSClient("TLS", false).apply {
                 setTrustManager(trust)
@@ -176,7 +264,7 @@ class FtpsSession private constructor(private val ftp: FTPSClient) : Closeable {
                     throw RemoteException(ftp.replyCode, ftp.replyString.trim())
                 }
                 runCatching { ftp.sendCommand("OPTS", "UTF8 ON") }
-                return FtpsSession(ftp)
+                return FtpsSession(ftp, useMlsd)
             } catch (e: Exception) {
                 runCatching { ftp.disconnect() }
                 throw e

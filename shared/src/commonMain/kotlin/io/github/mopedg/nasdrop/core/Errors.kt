@@ -23,6 +23,17 @@ fun Throwable.toUserMessage(): String = when (this) {
         552 -> "Auf der Festplatte ist nicht genug Platz."
         else -> "Die FritzBox meldet: $message"
     }
+    is DeleteFailedException -> {
+        val name = RemotePath.name(path)
+        val reason = (cause as? RemoteException)?.message?.takeIf { it.isNotBlank() } ?: "unbekannter Grund"
+        if (isDirectory) {
+            "Der Ordner „$name“ konnte nicht gelöscht werden. Er ist vielleicht geschützt (z. B. ein Ordner der " +
+                "FritzBox selbst oder das Laufwerk) oder enthält Dateien, die die FritzBox nicht anzeigt. " +
+                "Pfad: $path – Antwort der FritzBox: $reason"
+        } else {
+            "„$name“ konnte nicht gelöscht werden (Pfad: $path). Antwort der FritzBox: $reason"
+        }
+    }
     is SecurityException -> "Kein Zugriff mehr auf die Datei. Bitte wähle oder teile sie noch einmal."
     is java.io.FileNotFoundException -> "Die Datei wurde nicht gefunden – wurde sie gelöscht oder verschoben?"
     else -> message ?: this::class.simpleName ?: "Unbekannter Fehler"
@@ -30,7 +41,7 @@ fun Throwable.toUserMessage(): String = when (this) {
 
 /** True if retrying (possibly on a fresh connection) has a chance to succeed. */
 fun Throwable.isTransient(): Boolean = when (this) {
-    is UntrustedCertificateException, is LoginFailedException -> false
+    is UntrustedCertificateException, is LoginFailedException, is DeleteFailedException -> false
     is RemoteException -> !permanent
     is UnknownHostException -> true // mobile network may come back
     is java.io.FileNotFoundException -> false

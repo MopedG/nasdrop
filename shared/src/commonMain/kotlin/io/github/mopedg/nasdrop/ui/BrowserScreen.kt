@@ -30,6 +30,8 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.automirrored.filled.ViewList
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.MoreVert
@@ -106,6 +108,13 @@ fun BrowserScreen(
                             Icon(Icons.Filled.CreateNewFolder, contentDescription = "Neuer Ordner")
                         }
                     }
+                    IconButton(onClick = state::toggleGridView) {
+                        if (stored.gridView) {
+                            Icon(Icons.AutoMirrored.Filled.ViewList, contentDescription = "Als Liste anzeigen")
+                        } else {
+                            Icon(Icons.Filled.GridView, contentDescription = "Als Kacheln anzeigen")
+                        }
+                    }
                     IconButton(onClick = state::refresh) {
                         Icon(Icons.Filled.Refresh, contentDescription = "Aktualisieren")
                     }
@@ -141,6 +150,12 @@ fun BrowserScreen(
             )
         },
         snackbarHost = { SnackbarHost(snackbar) },
+        floatingActionButton = {
+            // Phone: a small upload button instead of the big upload area (most uploads come via "Teilen").
+            if (onPickMedia != null && state.canWriteHere && state.pendingShare.isEmpty()) {
+                UploadButton(onPickMedia = onPickMedia, onPickFiles = onPickFiles)
+            }
+        },
     ) { padding ->
         Column(Modifier.padding(padding).fillMaxSize()) {
             Breadcrumbs(
@@ -164,7 +179,7 @@ fun BrowserScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                 )
-            } else {
+            } else if (onPickMedia == null) {
                 DropZone(
                     targetPath = state.currentPath,
                     hover = state.dragHover,
@@ -203,14 +218,20 @@ fun BrowserScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
 
-                    else -> FileList(
-                        entries = state.entries,
-                        onClick = { if (it.isDirectory) state.openDir(it.path) else state.open(it) },
-                        onDownload = state::download,
-                        onRename = { toRename = it },
-                        onDelete = { toDelete = it },
-                        canEdit = { !state.isProtected(it) },
-                    )
+                    else -> {
+                        val actions = EntryActions(
+                            onOpen = { if (it.isDirectory) state.openDir(it.path) else state.open(it) },
+                            onDownload = state::download,
+                            onRename = { toRename = it },
+                            onDelete = { toDelete = it },
+                            canEdit = { !state.isProtected(it) },
+                        )
+                        if (stored.gridView) {
+                            FileGrid(state, state.entries, actions)
+                        } else {
+                            FileList(state, state.entries, actions)
+                        }
+                    }
                 }
                 if (state.loading && state.entries.isNotEmpty()) {
                     LinearProgressIndicator(Modifier.fillMaxWidth().align(Alignment.TopCenter))
@@ -375,85 +396,6 @@ private fun ShareBanner(
                 }
                 TextButton(onClick = onCancel) { Text("Abbrechen") }
             }
-        }
-    }
-}
-
-@Composable
-private fun FileList(
-    entries: List<RemoteEntry>,
-    onClick: (RemoteEntry) -> Unit,
-    onDownload: (RemoteEntry) -> Unit,
-    onRename: (RemoteEntry) -> Unit,
-    onDelete: (RemoteEntry) -> Unit,
-    canEdit: (RemoteEntry) -> Boolean,
-) {
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
-        items(entries, key = { it.path }) { entry ->
-            var menu by remember { mutableStateOf(false) }
-            ListItem(
-                modifier = Modifier.clickable { onClick(entry) },
-                leadingContent = {
-                    Box(
-                        Modifier
-                            .size(40.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(
-                                if (entry.isDirectory) MaterialTheme.colorScheme.primaryContainer
-                                else MaterialTheme.colorScheme.surfaceVariant,
-                            ),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            iconFor(entry),
-                            contentDescription = null,
-                            tint = if (entry.isDirectory) MaterialTheme.colorScheme.onPrimaryContainer
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                },
-                headlineContent = { Text(entry.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
-                supportingContent = {
-                    val details = listOfNotNull(
-                        if (entry.isDirectory) null else formatBytes(entry.size),
-                        formatDate(entry.modifiedMillis).ifEmpty { null },
-                    ).joinToString(" · ")
-                    if (details.isNotEmpty()) Text(details)
-                },
-                trailingContent = trailing@{
-                    // A picked folder on the start screen has no actions (no rename/delete, no download).
-                    if (entry.isDirectory && !canEdit(entry)) return@trailing
-                    Box {
-                        IconButton(onClick = { menu = true }) {
-                            Icon(Icons.Filled.MoreVert, contentDescription = "Aktionen für ${entry.name}")
-                        }
-                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                            if (!entry.isDirectory) {
-                                DropdownMenuItem(
-                                    text = { Text("Öffnen") },
-                                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, null) },
-                                    onClick = { menu = false; onClick(entry) },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Herunterladen") },
-                                    leadingIcon = { Icon(Icons.Filled.Download, null) },
-                                    onClick = { menu = false; onDownload(entry) },
-                                )
-                            }
-                            if (canEdit(entry)) DropdownMenuItem(
-                                text = { Text("Umbenennen") },
-                                leadingIcon = { Icon(Icons.Filled.Edit, null) },
-                                onClick = { menu = false; onRename(entry) },
-                            )
-                            if (canEdit(entry)) DropdownMenuItem(
-                                text = { Text("Löschen") },
-                                leadingIcon = { Icon(Icons.Filled.Delete, null) },
-                                onClick = { menu = false; onDelete(entry) },
-                            )
-                        }
-                    }
-                },
-            )
         }
     }
 }

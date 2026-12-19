@@ -33,6 +33,8 @@ class AndroidServices(private val context: Context) : PlatformServices {
 
     override val cacheDir: File = File(context.cacheDir, "open")
 
+    override val thumbnailDir: File = File(context.cacheDir, "thumbs")
+
     override fun createDownloadTarget(fileName: String): DownloadTarget = MediaStoreDownload(context, fileName)
 
     override fun openLocalFile(file: File, displayName: String) {

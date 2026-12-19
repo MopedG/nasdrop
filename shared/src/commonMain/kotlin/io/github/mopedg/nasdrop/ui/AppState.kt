@@ -53,6 +53,8 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
 
     val transfers = TransferManager(scope, services, store::find) { _messages.tryEmit(it) }
 
+    val thumbnails = ThumbnailLoader(services.thumbnailDir, store::find, transfers)
+
     var screen: Screen by mutableStateOf(if (store.state.value.connections.isEmpty()) Screen.Setup(null) else Screen.Browser)
         private set
     var currentPath by mutableStateOf("/")
@@ -191,9 +193,14 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
     }
 
     private fun closeClient() {
+        scope.launch { thumbnails.close() }
         val old = client ?: return
         client = null
         scope.launch { old.close() }
+    }
+
+    fun toggleGridView() {
+        store.update { it.copy(gridView = !it.gridView) }
     }
 
     // ---------- Browsing ----------

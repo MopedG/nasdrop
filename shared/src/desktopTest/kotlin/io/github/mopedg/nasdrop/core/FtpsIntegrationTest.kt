@@ -94,6 +94,48 @@ class FtpsIntegrationTest {
     }
 
     @Test
+    fun readHeadStopsEarlyAndKeepsTheConnectionUsable() {
+        if (port == null) return
+        val data = Random(3).nextBytes(5 * 1024 * 1024)
+        File(root, "Kopf").mkdirs()
+        File(root, "Kopf/gross.jpg").writeBytes(data)
+        File(root, "Kopf/klein.jpg").writeBytes(data.copyOf(1000))
+        FtpsSession.open(pinned()).use { s ->
+            repeat(3) {
+                assertContentEquals(data.copyOf(128 * 1024), s.readHead("/Kopf/gross.jpg", 128 * 1024))
+                assertContentEquals(data.copyOf(1000), s.readHead("/Kopf/klein.jpg", 128 * 1024))
+                assertEquals(listOf("gross.jpg", "klein.jpg"), s.list("/Kopf").map { it.name })
+            }
+        }
+    }
+
+    @Test
+    fun hiddenFilesAreHiddenButDeletedWithTheFolder() {
+        if (port == null) return
+        for (mlsd in listOf(true, false)) {
+            File(root, "Versteckt/Unter").mkdirs()
+            File(root, "Versteckt/.nomedia").writeText("")
+            File(root, "Versteckt/Unter/.DS_Store").writeText("x")
+            File(root, "Versteckt/foto.jpg").writeText("y")
+            FtpsSession.open(pinned(), useMlsd = mlsd).use { s ->
+                assertEquals(listOf("Unter", "foto.jpg"), s.list("/Versteckt").map { it.name }, "mlsd=$mlsd")
+                assertEquals(3, s.list("/Versteckt", includeHidden = true).size, "mlsd=$mlsd")
+                assertEquals(3, s.deleteRecursively("/Versteckt"))
+            }
+            assertTrue(!File(root, "Versteckt").exists(), "mlsd=$mlsd")
+        }
+    }
+
+    @Test
+    fun failedDeleteNamesThePath() {
+        if (port == null) return
+        val e = assertFailsWith<DeleteFailedException> {
+            FtpsSession.open(pinned()).use { it.deleteRecursively("/gibt-es-nicht") }
+        }
+        assertEquals("/gibt-es-nicht", e.path)
+    }
+
+    @Test
     fun uploadResumesAfterConnectionLossAndAvoidsNameClash() = runBlocking {
         if (port == null) return@runBlocking
         val connection = pinned()

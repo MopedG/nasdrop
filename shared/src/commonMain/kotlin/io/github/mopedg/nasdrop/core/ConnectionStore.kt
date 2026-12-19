@@ -12,6 +12,8 @@ data class StoredState(
     val selectedId: String? = null,
     /** Last opened folder per connection id. */
     val lastPaths: Map<String, String> = emptyMap(),
+    /** Show folders as a grid of preview tiles instead of a list. */
+    val gridView: Boolean = false,
 )
 
 /** Saved connections (including passwords), persisted encrypted via [SecureStorage]. */

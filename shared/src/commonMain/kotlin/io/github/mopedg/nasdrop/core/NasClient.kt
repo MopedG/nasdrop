@@ -53,5 +53,6 @@ class NasClient(val connection: NasConnection) {
     }
 
     private fun IOException.isConnectionProblem() =
-        this !is RemoteException && this !is LoginFailedException && this !is UntrustedCertificateException
+        this !is RemoteException && this !is LoginFailedException && this !is UntrustedCertificateException &&
+            this !is DeleteFailedException
 }

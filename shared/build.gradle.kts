@@ -31,6 +31,8 @@ kotlin {
         val desktopTest by getting {
             dependencies {
                 implementation(kotlin("test"))
+                // Native Skia for the thumbnail tests (the app gets it from desktopApp).
+                implementation(compose.desktop.currentOs)
             }
         }
     }

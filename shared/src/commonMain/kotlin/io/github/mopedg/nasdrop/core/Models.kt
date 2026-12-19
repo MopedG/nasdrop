@@ -51,6 +51,9 @@ interface DownloadTarget {
 interface PlatformServices {
     val secureStorage: SecureStorage
     val cacheDir: java.io.File
+
+    /** Small preview pictures; may be deleted by the system at any time. */
+    val thumbnailDir: java.io.File get() = java.io.File(cacheDir.parentFile ?: cacheDir, "nasdrop-thumbs")
     fun createDownloadTarget(fileName: String): DownloadTarget
     fun openLocalFile(file: java.io.File, displayName: String)
     fun onTransfersActiveChanged(active: Boolean) {}

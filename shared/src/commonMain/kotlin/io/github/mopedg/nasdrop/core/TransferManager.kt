@@ -104,11 +104,17 @@ class TransferManager(
     }
 
     /** Downloads into the cache (if not cached yet) and opens the file with the system viewer. */
-    fun enqueueOpen(connectionId: String, entry: RemoteEntry) {
-        val folder = File(services.cacheDir, "%08x".format((connectionId + entry.path).hashCode()))
-        val file = File(folder, entry.name)
-        val cached = file.exists() && file.length() == entry.size &&
+    /** Where a file opened from the NAS is kept, so opening it again needs no download. */
+    fun openCacheFile(connectionId: String, entry: RemoteEntry): File =
+        File(File(services.cacheDir, "%08x".format((connectionId + entry.path).hashCode())), entry.name)
+
+    fun isCached(file: File, entry: RemoteEntry): Boolean =
+        file.exists() && file.length() == entry.size &&
             (entry.modifiedMillis == null || file.lastModified() == entry.modifiedMillis)
+
+    fun enqueueOpen(connectionId: String, entry: RemoteEntry) {
+        val file = openCacheFile(connectionId, entry)
+        val cached = isCached(file, entry)
         if (cached) {
             services.openLocalFile(file, entry.name)
             return
