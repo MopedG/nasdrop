@@ -24,9 +24,29 @@ class RemoteException(val code: Int, message: String) : IOException(message) {
 /**
  * One logged-in FTPS (explicit TLS) connection. Not thread safe: use from one thread at a time.
  */
-class FtpsSession private constructor(private val ftp: FTPSClient, useMlsd: Boolean) : Closeable {
+class FtpsSession private constructor(private val ftp: FTPSClient, useMlsd: Boolean, host: String) : Closeable {
 
-    private val supportsMlsd = useMlsd && runCatching { ftp.hasFeature("MLST") }.getOrDefault(false)
+    // Asked once per server (FEAT costs a round trip on every login otherwise).
+    private val supportsMlsd = useMlsd && mlsdByHost.getOrPut(host) {
+        runCatching { ftp.hasFeature("MLST") }.getOrDefault(false)
+    }
+
+    /**
+     * Whether the connection still answers, within [timeoutMs]. A mobile network can drop an idle
+     * connection without telling either side; the next real command would then wait for the full
+     * reply timeout.
+     */
+    fun isAlive(timeoutMs: Int = 4_000): Boolean = try {
+        val old = ftp.soTimeout
+        ftp.soTimeout = timeoutMs
+        try {
+            ftp.sendNoOp()
+        } finally {
+            ftp.soTimeout = old
+        }
+    } catch (e: IOException) {
+        false
+    }
 
     /** null = not tried yet; whether the server understands "LIST -a" (show hidden files). */
     private var listHiddenWorks: Boolean? = null
@@ -251,6 +271,7 @@ class FtpsSession private constructor(private val ftp: FTPSClient, useMlsd: Bool
     companion object {
         const val PART_SUFFIX = ".nasdrop-part"
         private const val BUFFER_SIZE = 128 * 1024
+        private val mlsdByHost = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
 
         /** Connects, does the TLS handshake and logs in. Blocking. */
         /** How long to wait for the server's answer to a command before giving up. */
@@ -298,7 +319,7 @@ class FtpsSession private constructor(private val ftp: FTPSClient, useMlsd: Bool
                     throw RemoteException(ftp.replyCode, ftp.replyString.trim())
                 }
                 runCatching { ftp.sendCommand("OPTS", "UTF8 ON") }
-                return FtpsSession(ftp, useMlsd)
+                return FtpsSession(ftp, useMlsd, "${connection.host}:${connection.port}")
             } catch (e: Exception) {
                 runCatching { ftp.disconnect() }
                 throw e

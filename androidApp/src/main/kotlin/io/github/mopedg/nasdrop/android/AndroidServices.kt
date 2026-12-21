@@ -36,6 +36,7 @@ class AndroidServices(private val context: Context) : PlatformServices {
     override val cacheDir: File = File(context.cacheDir, "open")
 
     override val thumbnailDir: File = File(context.cacheDir, "thumbs")
+    override val listingDir: File = File(context.cacheDir, "listings")
 
     override fun createDownloadTarget(fileName: String): DownloadTarget = MediaStoreDownload(context, fileName)
 

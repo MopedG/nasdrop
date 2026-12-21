@@ -21,6 +21,7 @@ data class NasConnection(
     val scope: FolderScope get() = FolderScope(visibleFolders)
 }
 
+@Serializable
 data class RemoteEntry(
     val name: String,
     val path: String,
@@ -57,6 +58,9 @@ interface PlatformServices {
 
     /** Small preview pictures; may be deleted by the system at any time. */
     val thumbnailDir: java.io.File get() = java.io.File(cacheDir.parentFile ?: cacheDir, "nasdrop-thumbs")
+
+    /** Last known folder contents, shown while a folder loads; may be deleted by the system. */
+    val listingDir: java.io.File get() = java.io.File(cacheDir, ".listings")
     fun createDownloadTarget(fileName: String): DownloadTarget
     fun openLocalFile(file: java.io.File, displayName: String)
     fun onTransfersActiveChanged(active: Boolean) {}

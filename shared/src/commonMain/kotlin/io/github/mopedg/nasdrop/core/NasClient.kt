@@ -19,6 +19,7 @@ import java.net.SocketException
 class NasClient(val connection: NasConnection, private val replyTimeoutMs: Int = FtpsSession.REPLY_TIMEOUT_MS) {
     private val mutex = Mutex()
     private var session: FtpsSession? = null
+    private var lastUsed = 0L
 
     suspend fun list(path: String) = run { it.list(path) }
     suspend fun makeDirectory(path: String) = run { it.makeDirectory(path) }
@@ -38,8 +39,16 @@ class NasClient(val connection: NasConnection, private val replyTimeoutMs: Int =
     private suspend fun <T> run(block: (FtpsSession) -> T): T = withContext(Dispatchers.IO) {
         mutex.withLock {
             session?.let { existing ->
+                // Unused for a while (app in the background, phone on mobile data): check quickly that
+                // the connection still works instead of waiting for the reply timeout on a dead one.
+                if (System.currentTimeMillis() - lastUsed > IDLE_CHECK_MS && !existing.isAlive()) {
+                    existing.close()
+                    session = null
+                }
+            }
+            session?.let { existing ->
                 try {
-                    return@withLock block(existing)
+                    return@withLock block(existing).also { lastUsed = System.currentTimeMillis() }
                 } catch (e: IOException) {
                     if (!e.isConnectionProblem()) throw e
                     existing.close()
@@ -52,7 +61,7 @@ class NasClient(val connection: NasConnection, private val replyTimeoutMs: Int =
             val fresh = FtpsSession.open(connection, replyTimeoutMs = replyTimeoutMs)
             session = fresh
             try {
-                block(fresh)
+                block(fresh).also { lastUsed = System.currentTimeMillis() }
             } catch (e: IOException) {
                 if (e.isConnectionProblem()) {
                     fresh.close()
@@ -61,6 +70,10 @@ class NasClient(val connection: NasConnection, private val replyTimeoutMs: Int =
                 throw e
             }
         }
+    }
+
+    private companion object {
+        const val IDLE_CHECK_MS = 30_000L
     }
 
     private fun IOException.isConnectionProblem() =

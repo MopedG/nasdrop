@@ -262,6 +262,21 @@ fun BrowserScreen(
 
             TransfersPanel(state.transfers, Modifier.padding(horizontal = 16.dp))
 
+            if (state.browseError != null && state.entries.isNotEmpty()) {
+                // Showing the last known contents, but the folder couldn't be loaded just now.
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "Keine Verbindung – zeigt den letzten Stand.",
+                        Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    TextButton(onClick = state::refresh) { Text("Nochmal") }
+                }
+            }
             val shown = state.shownEntries
             if (!state.folderScope.isVirtualRoot(state.currentPath) && (state.entries.isNotEmpty() || state.isFiltered)) {
                 SortFilterBar(state, stored.sortOrder, Modifier.padding(bottom = 4.dp))

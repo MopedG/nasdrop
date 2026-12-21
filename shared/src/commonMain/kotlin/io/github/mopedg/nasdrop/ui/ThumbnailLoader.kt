@@ -12,6 +12,7 @@ import io.github.mopedg.nasdrop.core.RemoteException
 import io.github.mopedg.nasdrop.core.TransferManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -33,8 +34,8 @@ fun previewKind(entry: RemoteEntry): PreviewKind {
 }
 
 /**
- * Loads small preview pictures over a separate FTPS connection, one at a time, and keeps them in
- * memory and on disk so every preview is fetched only once.
+ * Loads small preview pictures over [CONNECTIONS] separate FTPS connections and keeps them in memory
+ * and on disk so every preview is fetched only once.
  *
  * - JPEG: only the first [HEAD_BYTES] are read for the preview the camera embedded. Without one,
  *   small files are downloaded completely.
@@ -48,9 +49,34 @@ class ThumbnailLoader(
     private val connectionFor: (String) -> NasConnection?,
     private val transfers: TransferManager,
 ) {
-    private val mutex = Mutex()
-    private var session: FtpsSession? = null
-    private var sessionConnection: NasConnection? = null
+    /** One preview connection; opened when first needed. */
+    private class Slot {
+        val mutex = Mutex()
+        var session: FtpsSession? = null
+        var connection: NasConnection? = null
+        var lastUsed = 0L
+
+        fun session(wanted: NasConnection): FtpsSession {
+            val existing = session
+            if (existing != null && connection == wanted) {
+                if (System.currentTimeMillis() - lastUsed < IDLE_CHECK_MS || existing.isAlive()) return existing
+            }
+            close()
+            return FtpsSession.open(wanted).also {
+                session = it
+                connection = wanted
+            }
+        }
+
+        fun close() {
+            session?.close()
+            session = null
+            connection = null
+        }
+    }
+
+    private val slots = List(CONNECTIONS) { Slot() }
+    private val freeSlots = Channel<Slot>(CONNECTIONS).apply { slots.forEach { trySend(it) } }
 
     private val memory = object : LinkedHashMap<String, ImageBitmap>(64, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ImageBitmap>?) = size > MEMORY_ENTRIES
@@ -74,30 +100,41 @@ class ThumbnailLoader(
         return withContext(Dispatchers.IO) {
             fromDisk(key)?.let { return@withContext it }
             if (File(dir, "$key.none").exists()) return@withContext null
-            mutex.withLock {
-                fromDisk(key)?.let { return@withLock it }
-                if (synchronized(failed) { key in failed }) return@withLock null
-                val bytes = try {
-                    fetch(connectionId, entry) { session(it) }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    closeSession()
-                    synchronized(failed) { failed += key }
-                    return@withLock null
-                }
-                dir.mkdirs()
-                if (bytes == null) {
-                    File(dir, "$key.none").createNewFile()
-                    return@withLock null
-                }
-                File(dir, "$key.jpg").writeBytes(bytes)
-                remember(key, bytes)
+            val slot = freeSlots.receive()
+            try {
+                slot.mutex.withLock { loadWith(slot, connectionId, entry, key) }
+            } finally {
+                freeSlots.trySend(slot)
             }
         }
     }
 
-    suspend fun close() = withContext(Dispatchers.IO) { mutex.withLock { closeSession() } }
+    private fun loadWith(slot: Slot, connectionId: String, entry: RemoteEntry, key: String): ImageBitmap? {
+                fromDisk(key)?.let { return it }
+                if (synchronized(failed) { key in failed }) return null
+                val bytes = try {
+                    fetch(connectionId, entry) { slot.session(it) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    slot.close()
+                    synchronized(failed) { failed += key }
+                    return null
+                } finally {
+                    slot.lastUsed = System.currentTimeMillis()
+                }
+                dir.mkdirs()
+                if (bytes == null) {
+                    File(dir, "$key.none").createNewFile()
+                    return null
+                }
+                val tmp = File(dir, "$key.jpg.tmp${slot.hashCode()}")
+                tmp.writeBytes(bytes)
+                tmp.renameTo(File(dir, "$key.jpg"))
+                return remember(key, bytes)
+    }
+
+    suspend fun close() = withContext(Dispatchers.IO) { slots.forEach { it.mutex.withLock { it.close() } } }
 
     /** Whether a preview (or the knowledge that there is none) is already stored. */
     fun isStored(connectionId: String, entry: RemoteEntry): Boolean {
@@ -185,21 +222,6 @@ class ThumbnailLoader(
         return session.readHead(entry.path, entry.size.toInt() + 1)
     }
 
-    private fun session(connection: NasConnection): FtpsSession {
-        val existing = session
-        if (existing != null && sessionConnection == connection) return existing
-        closeSession()
-        return FtpsSession.open(connection).also {
-            session = it
-            sessionConnection = connection
-        }
-    }
-
-    private fun closeSession() {
-        session?.close()
-        session = null
-        sessionConnection = null
-    }
 
     private fun key(connectionId: String, entry: RemoteEntry): String {
         val raw = "$connectionId|${entry.path}|${entry.size}|${entry.modifiedMillis}"
@@ -207,6 +229,9 @@ class ThumbnailLoader(
     }
 
     companion object {
+        /** Previews load over this many connections at once. */
+        const val CONNECTIONS = 2
+        private const val IDLE_CHECK_MS = 30_000L
         const val MAX_SIZE = 320
         const val HEAD_BYTES = 128 * 1024
         const val FULL_IMAGE_LIMIT = 4L * 1024 * 1024

@@ -116,6 +116,24 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
 
     private var client: NasClient? = null
     private var loadJob: Job? = null
+    private val listings = ListingCache(services.listingDir)
+    private var saveListingsJob: Job? = null
+
+    private fun rememberListing(connectionId: String, path: String, list: List<RemoteEntry>) {
+        listings.put(connectionId, path, list)
+        saveListingsJob?.cancel()
+        saveListingsJob = scope.launch(Dispatchers.IO) {
+            kotlinx.coroutines.delay(500)
+            listings.save()
+        }
+    }
+
+    /** Shows a change at once (the server already confirmed it); the background refresh follows. */
+    private fun changeShown(update: (List<RemoteEntry>) -> List<RemoteEntry>) {
+        val updated = update(entries)
+        entries = updated
+        activeConnection?.id?.let { rememberListing(it, currentPath, updated) }
+    }
 
     val activeConnection: NasConnection? get() = store.selected
 
@@ -286,7 +304,8 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
         val path = if (folders.contains(requested)) FolderScope.normalize(requested) else folders.home
         loadJob?.cancel()
         if (path != currentPath) {
-            entries = emptyList()
+            // Last known contents right away; the fresh listing replaces them when it arrives.
+            entries = if (folders.isVirtualRoot(path)) emptyList() else listings.get(c.connection.id, path) ?: emptyList()
             clearSelection()
         }
         currentPath = path
@@ -301,6 +320,7 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
         loadJob = scope.launch {
             try {
                 val list = c.list(path)
+                rememberListing(c.connection.id, path, list)
                 if (currentPath == path) {
                     entries = list
                     // Items that are gone (deleted, moved away) can't stay selected.
@@ -428,8 +448,12 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
         if (clean.isEmpty()) return
         scope.launch {
             try {
-                c.makeDirectory(RemotePath.join(currentPath, clean))
-                refresh()
+                val path = RemotePath.join(currentPath, clean)
+                c.makeDirectory(path)
+                if (RemotePath.parent(path) == currentPath) {
+                    changeShown { it + RemoteEntry(clean, path, isDirectory = true, size = -1, modifiedMillis = System.currentTimeMillis()) }
+                }
+                openDir(currentPath, showSpinner = false)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 _messages.tryEmit("Ordner konnte nicht erstellt werden: ${e.toUserMessage()}")
@@ -539,6 +563,7 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
                         val newPath = RemotePath.join(target, entry.name)
                         val wasPicked = isPicked(entry)
                         c.rename(entry.path, newPath)
+                        changeShown { l -> l.filterNot { it.path == entry.path } }
                         moved++
                         if (entry.isDirectory) {
                             replaceVisiblePath(entry.path, newPath)
@@ -687,6 +712,7 @@ class AppState(val services: PlatformServices, private val scope: CoroutineScope
             try {
                 val newPath = RemotePath.join(RemotePath.parent(entry.path) ?: "/", clean)
                 c.rename(entry.path, newPath)
+                changeShown { l -> l.map { if (it.path == entry.path) it.copy(name = clean, path = newPath) else it } }
                 if (entry.isDirectory) replaceVisiblePath(entry.path, newPath)
                 val open = currentPath
                 if (entry.isDirectory && (open == entry.path || open.startsWith(entry.path + "/"))) {

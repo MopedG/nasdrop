@@ -42,13 +42,16 @@ class PickedFolderTest {
 
     private fun dir(path: String) = RemoteEntry(path.substringAfterLast('/'), path, isDirectory = true, size = -1, modifiedMillis = null)
 
-    private fun newState(port: Int, visible: List<String>): AppState {
-        val pin = try {
-            FtpsSession.open(NasConnection("t", "T", "localhost", port, "nasdrop", "geheim")).close()
+    private val pin by lazy {
+        try {
+            FtpsSession.open(NasConnection("t", "T", "localhost", port!!, "nasdrop", "geheim")).close()
             null
         } catch (e: UntrustedCertificateException) {
             e.info.sha256
         }
+    }
+
+    private fun newState(port: Int, visible: List<String>): AppState {
         val saved = """{"connections":[{"id":"t","name":"Test","host":"localhost","port":$port,
             "username":"nasdrop","password":"geheim","pinnedCertSha256":"$pin",
             "visibleFolders":[${visible.joinToString(",") { "\"$it\"" }}]}],"selectedId":"t"}"""
@@ -125,5 +128,21 @@ class PickedFolderTest {
         delay(500)
         assertTrue(File(root, "Disk/Konflikt/a.jpg").exists())
         assertEquals("a", File(root, "Disk/Ziel/a.jpg").readText())
+    }
+
+    @Test
+    fun lastKnownContentsShowAtOnceAndWhenOffline() = runBlocking {
+        if (port == null || root == null) return@runBlocking
+        File(root, "Cache/Ordner").mkdirs()
+        File(root, "Cache/Ordner/bild.jpg").writeText("b")
+        val online = newState(port, listOf("/Cache/Ordner"))
+        until("listed") { online.entries.map { it.name } == listOf("bild.jpg") }
+        until("saved") { File(cache, ".listings/t.json").exists() }
+
+        // Next start, server unreachable: the folder shows right away, with a note.
+        val offline = newState(1, listOf("/Cache/Ordner"))
+        assertEquals(listOf("bild.jpg"), offline.entries.map { it.name })
+        until("error noted") { offline.browseError != null }
+        assertEquals(listOf("bild.jpg"), offline.entries.map { it.name })
     }
 }
